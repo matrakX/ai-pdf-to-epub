@@ -21,6 +21,31 @@ from ebooklib import epub
 import markdown
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# i18n — language-aware chapter fallback names
+# ═══════════════════════════════════════════════════════════════════════════
+
+_CHAPTER_NAMES: dict[str, dict[str, str]] = {
+    "tr": {"preamble": "Önsöz", "chapter": "Bölüm", "content": "İçerik"},
+    "en": {"preamble": "Preamble", "chapter": "Chapter", "content": "Content"},
+    "de": {"preamble": "Vorwort", "chapter": "Kapitel", "content": "Inhalt"},
+    "fr": {"preamble": "Préface", "chapter": "Chapitre", "content": "Contenu"},
+    "es": {"preamble": "Prefacio", "chapter": "Capítulo", "content": "Contenido"},
+    "it": {"preamble": "Prefazione", "chapter": "Capitolo", "content": "Contenuto"},
+    "pt": {"preamble": "Prefácio", "chapter": "Capítulo", "content": "Conteúdo"},
+    "nl": {"preamble": "Voorwoord", "chapter": "Hoofdstuk", "content": "Inhoud"},
+    "ru": {"preamble": "Предисловие", "chapter": "Глава", "content": "Содержание"},
+    "zh": {"preamble": "前言", "chapter": "第章", "content": "内容"},
+    "ja": {"preamble": "序文", "chapter": "章", "content": "目次"},
+    "ko": {"preamble": "서문", "chapter": "장", "content": "내용"},
+    "ar": {"preamble": "مقدمة", "chapter": "فصل", "content": "محتوى"},
+}
+
+def _i18n(language: str, key: str) -> str:
+    """Get localized chapter name. Falls back to English."""
+    return _CHAPTER_NAMES.get(language, _CHAPTER_NAMES["en"])[key]
+
+
 def _is_chapter_empty(md_text: str) -> bool:
     """Check if a chapter's markdown content is effectively empty."""
     stripped = re.sub(r'^#{1,3}\s+.*$', '', md_text, flags=re.MULTILINE)  # remove headings
@@ -270,6 +295,7 @@ def _split_by_pdf_toc(
     pdf_toc: list[tuple[int, str, int]],
     total_pages: int,
     pages_per_chunk: int,
+    language: str = "en",
 ) -> list[tuple[str, str, int]] | None:
     """
     Split markdown text using PDF TOC structure.
@@ -303,7 +329,7 @@ def _split_by_pdf_toc(
                 if before and chapters:
                     chapters[-1] = (chapters[-1][0], chapters[-1][1] + "\n\n" + before, chapters[-1][2])
                 elif before:
-                    chapters.append(("Önsöz", before, 1))
+                    chapters.append((_i18n(language, "preamble"), before, 1))
 
                 # Capture content from match point (title included)
                 remaining = remaining[match.start():]
@@ -334,7 +360,7 @@ def _split_by_pdf_toc(
         last = final_chapters[-1]
         final_chapters[-1] = (last[0], last[1] + "\n\n" + remaining.strip(), last[2])
     elif remaining.strip():
-        final_chapters.append(("İçerik", remaining.strip(), 1))
+        final_chapters.append((_i18n(language, "content"), remaining.strip(), 1))
 
     # Filter out empty chapters
     final_chapters = [(t, c, l) for t, c, l in final_chapters if not _is_chapter_empty(c)]
@@ -345,7 +371,7 @@ def _split_by_pdf_toc(
     return final_chapters
 
 
-def _split_by_headings(md_text: str) -> list[tuple[str, str, int]]:
+def _split_by_headings(md_text: str, language: str = "en") -> list[tuple[str, str, int]]:
     """Fallback: split by Markdown headings. Returns [(title, content, level)]."""
     parts = re.split(r'^(#{1,3}\s+.+)$', md_text, flags=re.MULTILINE)
     chapters = []
@@ -361,15 +387,15 @@ def _split_by_headings(md_text: str) -> list[tuple[str, str, int]]:
                     brk = text.rfind("\n\n", idx, end)
                     if brk > idx:
                         end = brk + 2
-                chapters.append((f"Bölüm {ch_num}", text[idx:end].strip(), 1))
+                chapters.append((f"{_i18n(language, 'chapter')} {ch_num}", text[idx:end].strip(), 1))
                 idx, ch_num = end, ch_num + 1
         else:
-            chapters.append(("İçerik", text, 1))
+            chapters.append((_i18n(language, "content"), text, 1))
         return chapters
 
     preamble = parts[0].strip()
     if preamble:
-        chapters.append(("Önsöz", preamble, 1))
+        chapters.append((_i18n(language, "preamble"), preamble, 1))
 
     for i in range(1, len(parts), 2):
         heading = parts[i]
@@ -614,10 +640,10 @@ def build_epub(
     # Chapter splitting — try PDF TOC first, fallback to headings
     chapters_data = None
     if pdf_toc:
-        chapters_data = _split_by_pdf_toc(markdown_text, pdf_toc, total_pages, pages_per_chunk)
+        chapters_data = _split_by_pdf_toc(markdown_text, pdf_toc, total_pages, pages_per_chunk, language)
 
     if not chapters_data:
-        chapters_data = _split_by_headings(markdown_text)
+        chapters_data = _split_by_headings(markdown_text, language)
 
     # Build chapters — skip empty ones
     epub_chapters = []

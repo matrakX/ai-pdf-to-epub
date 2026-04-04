@@ -136,24 +136,24 @@ def _generate_html_diff(
 
     header = f"""
     <div class="stats">
-        <h2>Metin Korunma Raporu</h2>
-        <div class="score {score_class}">%{score_pct:.1f} metin korundu</div>
+        <h2>Text Preservation Report</h2>
+        <div class="score {score_class}">{score_pct:.1f}% text preserved</div>
         <div class="stat-grid">
-            <div class="stat-item"><div class="label">Orijinal kelime</div><div class="value">{total_orig:,}</div></div>
-            <div class="stat-item"><div class="label">İşlenmiş kelime</div><div class="value">{total_proc:,}</div></div>
-            <div class="stat-item"><div class="label">Korunan</div><div class="value" style="color:#22863a">{preserved:,}</div></div>
-            <div class="stat-item"><div class="label">Eklenen</div><div class="value" style="color:#0366d6">{added:,}</div></div>
-            <div class="stat-item"><div class="label">Çıkarılan</div><div class="value" style="color:#cb2431">{removed:,}</div></div>
+            <div class="stat-item"><div class="label">Original words</div><div class="value">{total_orig:,}</div></div>
+            <div class="stat-item"><div class="label">Processed words</div><div class="value">{total_proc:,}</div></div>
+            <div class="stat-item"><div class="label">Preserved</div><div class="value" style="color:#22863a">{preserved:,}</div></div>
+            <div class="stat-item"><div class="label">Added</div><div class="value" style="color:#0366d6">{added:,}</div></div>
+            <div class="stat-item"><div class="label">Removed</div><div class="value" style="color:#cb2431">{removed:,}</div></div>
         </div>
     </div>
     """
 
     # Chunk score bars
-    chunk_html = '<div class="chunk-scores"><strong>Parça bazlı skor:</strong><br/>'
+    chunk_html = '<div class="chunk-scores"><strong>Per-chunk score:</strong><br/>'
     for i, s in enumerate(chunk_scores):
         color = "#22863a" if s >= 0.9 else ("#e36209" if s >= 0.7 else "#cb2431")
         width = max(4, int(s * 60))
-        chunk_html += f'<span class="chunk-bar" style="width:{width}px;background:{color}" title="Parça {i+1}: %{s*100:.0f}"></span>'
+        chunk_html += f'<span class="chunk-bar" style="width:{width}px;background:{color}" title="Chunk {i+1}: {s*100:.0f}%"></span>'
     chunk_html += '</div>'
 
     # Word-level diff (limit to first 2000 ops to keep report manageable)
@@ -161,7 +161,7 @@ def _generate_html_diff(
     op_count = 0
     for tag, i1, i2, j1, j2 in sm.get_opcodes():
         if op_count > 2000:
-            diff_parts.append('<span style="color:#666">[... kalan farklar kısaltıldı ...]</span>')
+            diff_parts.append('<span style="color:#666">[... remaining differences truncated ...]</span>')
             break
         if tag == "equal":
             text = " ".join(orig_words[i1:i2])
@@ -179,6 +179,6 @@ def _generate_html_diff(
             diff_parts.append(f'<span class="ins">{html_escape(new)}</span>')
         op_count += 1
 
-    diff_html = '<h3>Detaylı Fark Görünümü</h3>\n<div class="diff-text">' + " ".join(diff_parts) + '</div>'
+    diff_html = '<h3>Detailed Diff View</h3>\n<div class="diff-text">' + " ".join(diff_parts) + '</div>'
 
     return f"<html><head>{css}</head><body>{header}{chunk_html}{diff_html}</body></html>"

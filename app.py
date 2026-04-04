@@ -26,7 +26,7 @@ from pathlib import Path
 import gradio as gr
 
 from extractor import extract_pdf, ExtractionResult
-from processor import process_chunks, ProcessingResult, FontStats
+from processor import process_chunks, translate_chunks, ProcessingResult, FontStats
 from builder import build_epub
 from differ import compute_diff, DiffResult
 from validator import validate_epub, ValidationResult
@@ -236,6 +236,132 @@ def _generate_preview_html(markdown_text: str, extraction: ExtractionResult) -> 
 
 
 # ═══════════════════════════════════════════════════════════════════════════
+# Translate pipeline
+# ═══════════════════════════════════════════════════════════════════════════
+
+async def _translate_single(
+    pdf_path: str,
+    chunk_size: int,
+    api_key: str = "",
+    model: str = "",
+    source_lang: str = "auto",
+    target_lang: str = "tr",
+    progress_callback=None,
+) -> dict:
+    """Translate a single PDF and build EPUB in target language."""
+    log_lines = []
+
+    def log(msg: str):
+        log_lines.append(msg)
+        if progress_callback:
+            progress_callback("\n".join(log_lines))
+
+    pdf_name = Path(pdf_path).stem
+    log(f"📄 Opening PDF: {pdf_name}")
+
+    # ── Extract ──────────────────────────────────────────
+    log("🔍 Extracting text...")
+    extraction: ExtractionResult = extract_pdf(pdf_path, pages_per_chunk=chunk_size)
+
+    log(f"  • {extraction.total_pages} pages, {len(extraction.chunks)} chunks")
+    log(f"  • Body font: {extraction.font_stats.body_size}pt")
+    log(f"  • {len(extraction.images)} images, {len(extraction.footnotes)} footnotes")
+    if extraction.cover_image:
+        log("  • Cover image found ✓")
+
+    # Auto-detect source language
+    detected_source = source_lang
+    if source_lang == "auto":
+        detected_source = _detect_language(extraction.chunks[0].text if extraction.chunks else "")
+        log(f"  🌐 Detected source language: {detected_source}")
+
+    log(f"  🎯 Target language: {target_lang}")
+
+    # ── Translate with AI ────────────────────────────────
+    log(f"\n🌍 Translating {detected_source} → {target_lang} with AI ({model})...")
+    original_chunks_text = [c.text for c in extraction.chunks]
+
+    def on_progress(done, total, idx, success):
+        status = "✓" if success else "⚠"
+        log(f"  [{done}/{total}] Chunk {idx + 1} {status}")
+
+    results: list[ProcessingResult] = await translate_chunks(
+        extraction.chunks,
+        font_stats=extraction.font_stats,
+        on_progress=on_progress,
+        api_key=api_key,
+        model=model,
+        source_lang=detected_source,
+        target_lang=target_lang,
+    )
+
+    success_count = sum(1 for r in results if r.success)
+    log(f"\n📊 Translation results: {success_count}/{len(results)} successful")
+
+    # Token/cost summary
+    total_prompt_tokens = sum(r.prompt_tokens for r in results)
+    total_completion_tokens = sum(r.completion_tokens for r in results)
+    total_cached_tokens = sum(r.cached_tokens for r in results)
+    total_cost = sum(r.cost_usd for r in results)
+
+    if total_prompt_tokens > 0:
+        log(f"💰 Token usage: {total_prompt_tokens:,} input + {total_completion_tokens:,} output "
+            f"({total_cached_tokens:,} cached), total cost: ${total_cost:.4f}")
+
+    for r in results:
+        if r.error:
+            log(f"  ⚠ Chunk {r.chunk_index + 1}: {r.error}")
+
+    # ── Merge markdown ───────────────────────────────────
+    markdown_text = "\n\n".join(r.markdown for r in results)
+
+    # ── Build EPUB ───────────────────────────────────────
+    log("\n📖 Building EPUB...")
+    output_dir = Path(tempfile.mkdtemp(prefix="epub_"))
+    _temp_dirs.append(output_dir)
+    epub_path = output_dir / f"{pdf_name}_{target_lang}.epub"
+
+    build_epub(
+        markdown_text=markdown_text,
+        output_path=epub_path,
+        title=extraction.title_guess,
+        author=extraction.author_guess,
+        language=target_lang,
+        cover_image=extraction.cover_image,
+        images=extraction.images,
+        pdf_toc=extraction.pdf_toc,
+        total_pages=extraction.total_pages,
+        pages_per_chunk=chunk_size,
+    )
+    epub_size = epub_path.stat().st_size
+    size_str = f"{epub_size / (1024*1024):.1f} MB" if epub_size >= 1024*1024 else f"{epub_size / 1024:.0f} KB"
+    log(f"  ✓ EPUB created: {epub_path.name} ({size_str})")
+
+    # ── Validate ─────────────────────────────────────────
+    log("\n🔎 Validating EPUB...")
+    val_result: ValidationResult = validate_epub(epub_path)
+    log(val_result.summary())
+
+    # ── Diff (original vs translation) ───────────────────
+    log("\n📊 Generating comparison report...")
+    diff_result: DiffResult = compute_diff(original_chunks_text, [r.markdown for r in results])
+    diff_html = diff_result.html_report
+
+    # ── Preview ──────────────────────────────────────────
+    preview_html = _generate_preview_html(markdown_text, extraction)
+
+    log(f"\n✅ Translation complete!")
+
+    return {
+        "epub_path": str(epub_path),
+        "log": "\n".join(log_lines),
+        "diff_html": diff_html,
+        "preview_html": preview_html,
+        "validation": val_result.summary(),
+    }
+
+
+# ═══════════════════════════════════════════════════════════════════════════
 # Gradio handlers
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -326,6 +452,90 @@ def convert_handler(files, chunk_size, generate_diff, api_key, model, language, 
     return output_file, combined_log, combined_preview, combined_diff, combined_validation
 
 
+def translate_handler(files, chunk_size, api_key, model, source_lang, target_lang, progress=gr.Progress()):
+    """Translation handler — translates PDF(s) and builds EPUB in target language."""
+    if not files:
+        return None, "❌ Please upload a PDF file.", "", "", ""
+
+    if not isinstance(files, list):
+        files = [files]
+
+    file_paths = []
+    for f in files:
+        if hasattr(f, "name"):
+            file_paths.append(f.name)
+        elif isinstance(f, str):
+            file_paths.append(f)
+
+    if not file_paths:
+        return None, "❌ No valid PDF file found.", "", "", ""
+
+    # Validate API key (translation always needs one)
+    api_key = (api_key or "").strip()
+    if not api_key:
+        from processor import DEFAULT_API_KEY
+        api_key = DEFAULT_API_KEY
+    if not api_key:
+        return None, "❌ Please enter your OpenRouter API key. Translation requires an API key.", "", "", ""
+
+    is_batch = len(file_paths) > 1
+    all_logs = []
+    epub_paths = []
+    all_diff_html = []
+    all_preview_html = []
+    all_validation = []
+
+    _cleanup_temp_dirs()
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+
+    try:
+        for i, pdf_path in enumerate(file_paths):
+            if is_batch:
+                all_logs.append(f"\n{'='*60}\n📚 File {i+1}/{len(file_paths)}: {Path(pdf_path).name}\n{'='*60}")
+            try:
+                result = loop.run_until_complete(
+                    _translate_single(pdf_path, chunk_size,
+                                      api_key=api_key, model=model,
+                                      source_lang=source_lang, target_lang=target_lang)
+                )
+                epub_paths.append(result["epub_path"])
+                all_logs.append(result["log"])
+                if result["diff_html"]:
+                    all_diff_html.append(result["diff_html"])
+                all_preview_html.append(result["preview_html"])
+                all_validation.append(result["validation"])
+            except Exception as e:
+                error_msg = f"❌ File failed: {Path(pdf_path).name} — {e}"
+                all_logs.append(error_msg)
+                all_validation.append(error_msg)
+    finally:
+        loop.close()
+
+    combined_log = "\n".join(all_logs)
+    combined_validation = "\n\n".join(all_validation)
+    combined_preview = "\n<hr style='margin:2em 0;'/>\n".join(all_preview_html)
+    combined_diff = "\n".join(all_diff_html) if all_diff_html else "<p>No comparison report.</p>"
+
+    if not epub_paths:
+        return None, combined_log, "", combined_diff, combined_validation
+
+    if is_batch:
+        zip_dir = Path(tempfile.mkdtemp(prefix="epub_translate_batch_"))
+        _temp_dirs.append(zip_dir)
+        zip_path = zip_dir / "translated_batch.zip"
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+            for ep in epub_paths:
+                zf.write(ep, Path(ep).name)
+        output_file = str(zip_path)
+        combined_log += f"\n\n📦 {len(epub_paths)} translated EPUBs packaged into ZIP file."
+    else:
+        output_file = epub_paths[0]
+
+    return output_file, combined_log, combined_preview, combined_diff, combined_validation
+
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Language detection
 # ═══════════════════════════════════════════════════════════════════════════
@@ -400,17 +610,23 @@ LANGUAGE_CHOICES = [
 
 def create_ui():
     with gr.Blocks(
-        title="PDF to EPUB Converter",
+        title="PDF to EPUB Converter & Translator",
         theme=gr.themes.Soft(),
     ) as app:
         gr.Markdown(
-            "# 📖 PDF to EPUB Converter\n"
-            "Convert PDF files to professional EPUB e-books using AI-powered text formatting.\n"
-            "Supports any language. Single or batch conversion."
+            "# 📖 PDF to EPUB — Convert & Translate\n"
+            "Convert PDF files to EPUB or translate them into another language.\n"
+            "Supports any language. Single or batch processing."
         )
 
         with gr.Row():
             with gr.Column(scale=1):
+                mode_radio = gr.Radio(
+                    choices=["📖 Convert", "🌍 Translate"],
+                    value="📖 Convert",
+                    label="Mode",
+                )
+
                 file_input = gr.File(
                     label="PDF File(s)",
                     file_types=[".pdf"],
@@ -438,6 +654,14 @@ def create_ui():
                         label="Document Language",
                         info="Auto-detect works for most languages",
                     )
+                    # Translation-specific: target language
+                    target_language_dropdown = gr.Dropdown(
+                        choices=[label for label, _ in LANGUAGE_CHOICES if _ != "auto"],
+                        value="Türkçe",
+                        label="Target Language",
+                        info="The language to translate the PDF into",
+                        visible=False,
+                    )
 
                 with gr.Accordion("🔧 Advanced", open=False):
                     chunk_slider = gr.Slider(
@@ -451,7 +675,7 @@ def create_ui():
                         info="Compare original and AI output",
                     )
 
-                convert_btn = gr.Button("🚀 Convert", variant="primary", size="lg")
+                action_btn = gr.Button("🚀 Convert", variant="primary", size="lg")
 
             with gr.Column(scale=2):
                 with gr.Tabs():
@@ -477,18 +701,47 @@ def create_ui():
                             interactive=False,
                         )
 
-        def _on_convert(files, chunk_size, generate_diff, api_key, model, language_label, progress=gr.Progress()):
-            # Map language label to code
+        # --- Mode toggle: show/hide target language, update button label ---
+        def _on_mode_change(mode):
+            is_translate = mode == "🌍 Translate"
+            return (
+                gr.update(visible=is_translate),                     # target_language_dropdown
+                gr.update(label="Source Language" if is_translate else "Document Language"),  # language_dropdown label
+                gr.update(value="🌍 Translate" if is_translate else "🚀 Convert"),           # action_btn label
+            )
+
+        mode_radio.change(
+            fn=_on_mode_change,
+            inputs=[mode_radio],
+            outputs=[target_language_dropdown, language_dropdown, action_btn],
+        )
+
+        # --- Unified click handler ---
+        def _on_action(mode, files, chunk_size, generate_diff, api_key, model,
+                       language_label, target_language_label, progress=gr.Progress()):
+            # Map language labels to codes
             lang_code = "auto"
             for label, code in LANGUAGE_CHOICES:
                 if label == language_label:
                     lang_code = code
                     break
-            return convert_handler(files, chunk_size, generate_diff, api_key, model, lang_code, progress)
 
-        convert_btn.click(
-            fn=_on_convert,
-            inputs=[file_input, chunk_slider, diff_toggle, api_key_input, model_dropdown, language_dropdown],
+            if mode == "🌍 Translate":
+                target_code = "tr"
+                for label, code in LANGUAGE_CHOICES:
+                    if label == target_language_label:
+                        target_code = code
+                        break
+                return translate_handler(files, chunk_size, api_key, model,
+                                         lang_code, target_code, progress)
+            else:
+                return convert_handler(files, chunk_size, generate_diff, api_key,
+                                       model, lang_code, progress)
+
+        action_btn.click(
+            fn=_on_action,
+            inputs=[mode_radio, file_input, chunk_slider, diff_toggle,
+                    api_key_input, model_dropdown, language_dropdown, target_language_dropdown],
             outputs=[output_file, log_output, preview_html, diff_html, validation_output],
         )
 

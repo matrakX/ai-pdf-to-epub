@@ -764,3 +764,287 @@ def process_chunks_sync(
 ) -> list[ProcessingResult]:
     """Synchronous wrapper."""
     return asyncio.run(process_chunks(chunks, font_stats, on_progress, api_key, model, language))
+
+
+# ═══════════════════════════════════════════════════════════════════════════
+# Translation mode
+# ═══════════════════════════════════════════════════════════════════════════
+
+def _build_translation_prompt(source_lang: str, target_lang: str) -> str:
+    """Build system prompt for translating + formatting PDF text."""
+    return f"""\
+You are a professional book translator and formatter. Translate annotated PDF text from {source_lang} to {target_lang} and output clean Markdown.
+
+## RULES
+1. Translate ALL text faithfully from {source_lang} to {target_lang}. Preserve the author's tone, style, and intent.
+2. `[H1:...]`→`#`, `[H2:...]`→`##`, `[H3:...]`→`###`, `[BODY:...]`→paragraph.
+3. Remove all semantic tags, `--- Page N ---`, `--- Footnotes ---` lines from output.
+4. Preserve **bold**, *italic* formatting. Keep `[IMAGE:...]` unchanged. Translate footnote text but keep `[^N]` refs/defs.
+5. Remove `[TABLE]`/`[/TABLE]` tags but translate table content.
+6. Merge broken lines into proper paragraphs. Single blank line between paragraphs.
+7. Fix word boundaries before translating: false spaces and merged words.
+8. Scene breaks→`---`. Epigraphs/letters→blockquote. Lists→Markdown lists.
+9. Proper nouns remain in original form unless they have a well-known {target_lang} equivalent.
+10. Technical terms, book/movie titles: keep original in parentheses if helpful.
+11. Translate idioms to natural {target_lang} equivalents, NOT word-for-word.
+12. Each source paragraph = one translated paragraph. Do NOT merge or split paragraphs.
+
+## NEVER
+- Skip or summarize any paragraph.
+- Add commentary, translator notes, or explanations.
+- Wrap in code fences.
+- Leave untranslated text (except proper nouns per rule 9-10).
+- Change structure or order of content.
+
+Output only translated clean Markdown.\
+"""
+
+
+async def _call_openrouter_translate(
+    session: aiohttp.ClientSession,
+    chunk: Chunk,
+    semaphore: asyncio.Semaphore,
+    system_prompt: str,
+    prev_context: str = "",
+    api_key: str = "",
+    model: str = "",
+    **kwargs,
+) -> ProcessingResult:
+    """Call OpenRouter for translation. All chunks go through AI."""
+
+    font_prefix = kwargs.get("font_prefix", "")
+    glossary = kwargs.get("glossary", "")
+
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://github.com/matrak/pdf-to-epub",
+        "X-Title": "PDF-to-EPUB Translator",
+    }
+
+    base_payload = {
+        "model": model,
+        "temperature": 0.3,
+        "max_tokens": max(10000, len(chunk.text) * 3),
+    }
+
+    total_prompt_tokens = 0
+    total_completion_tokens = 0
+    total_cached_tokens = 0
+
+    async def _single_call(messages: list[dict]) -> tuple[str | None, str | None]:
+        nonlocal total_prompt_tokens, total_completion_tokens, total_cached_tokens
+        payload = {**base_payload, "messages": messages}
+
+        if messages and messages[0]["role"] == "system":
+            messages[0]["cache_control"] = {"type": "ephemeral"}
+
+        try:
+            async with session.post(
+                OPENROUTER_URL, headers=headers, json=payload,
+                timeout=aiohttp.ClientTimeout(total=300)
+            ) as resp:
+                body = await resp.json()
+                if resp.status == 200:
+                    content = body["choices"][0]["message"]["content"]
+                    for fence in ["```markdown\\n", "```\\n", "```"]:
+                        if content.startswith(fence):
+                            content = content[len(fence):]
+                    if content.endswith("```"):
+                        content = content[:-3]
+
+                    usage = body.get("usage", {})
+                    total_prompt_tokens += usage.get("prompt_tokens", 0)
+                    total_completion_tokens += usage.get("completion_tokens", 0)
+                    total_cached_tokens += usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+
+                    return content.strip(), None
+                elif resp.status == 429:
+                    return None, "rate_limited"
+                else:
+                    err = body.get("error", {}).get("message", f"HTTP {resp.status}")
+                    return None, err
+        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError) as e:
+            return None, str(e)
+
+    # Build user message with optional context and glossary
+    context_prefix = ""
+    if prev_context:
+        context_prefix = f"[CONTEXT — already translated]\\n{prev_context}\\n[END CONTEXT]\\n\\n"
+
+    glossary_prefix = ""
+    if glossary:
+        glossary_prefix = f"[GLOSSARY — use these translations consistently]\\n{glossary}\\n[END GLOSSARY]\\n\\n"
+
+    user_msg = f"{font_prefix}{glossary_prefix}{context_prefix}Translate and format (pages {chunk.page_start}-{chunk.page_end}):\\n\\n{chunk.text}"
+
+    async with semaphore:
+        for attempt in range(MAX_RETRIES):
+            messages = [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_msg},
+            ]
+
+            content, error = await _single_call(messages)
+
+            if error == "rate_limited":
+                await asyncio.sleep((2 ** attempt) * 2)
+                continue
+            if error:
+                if attempt < MAX_RETRIES - 1:
+                    await asyncio.sleep(2 ** attempt)
+                    continue
+                cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
+                return ProcessingResult(
+                    chunk_index=chunk.index,
+                    markdown=_fallback_clean(chunk.text),
+                    success=False,
+                    error=f"API error: {error}",
+                    prompt_tokens=total_prompt_tokens,
+                    completion_tokens=total_completion_tokens,
+                    cached_tokens=total_cached_tokens,
+                    cost_usd=cost,
+                )
+
+            content = _normalize_markdown(content)
+            struct_warnings = _validate_structure(content)
+
+            # Translation validation: paragraph count + minimum length
+            input_paras = [p.strip() for p in re.split(r'\\n\\s*\\n', chunk.text)
+                           if p.strip() and not re.match(r'---\\s*(?:Page|Sayfa)', p.strip())]
+            output_paras = [p.strip() for p in re.split(r'\\n\\s*\\n', content) if p.strip()]
+            para_ratio = len(output_paras) / max(len(input_paras), 1)
+
+            cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
+
+            # Accept if paragraph count is reasonable and content is substantial
+            if 0.5 <= para_ratio <= 1.8 and len(content) > len(chunk.text) * 0.2:
+                return ProcessingResult(
+                    chunk_index=chunk.index,
+                    markdown=content,
+                    success=True,
+                    word_ratio=para_ratio,
+                    validated=True,
+                    prompt_tokens=total_prompt_tokens,
+                    completion_tokens=total_completion_tokens,
+                    cached_tokens=total_cached_tokens,
+                    cost_usd=cost,
+                    structural_warnings=struct_warnings,
+                )
+
+            # Possibly truncated — retry
+            if attempt < MAX_RETRIES - 1:
+                continue
+
+            # Last attempt — accept if there's meaningful content
+            if len(content) > 100:
+                return ProcessingResult(
+                    chunk_index=chunk.index,
+                    markdown=content,
+                    success=True,
+                    error=f"Translation warning: para ratio {para_ratio:.0%}",
+                    word_ratio=para_ratio,
+                    validated=False,
+                    prompt_tokens=total_prompt_tokens,
+                    completion_tokens=total_completion_tokens,
+                    cached_tokens=total_cached_tokens,
+                    cost_usd=cost,
+                    structural_warnings=struct_warnings,
+                )
+
+    cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
+    return ProcessingResult(
+        chunk_index=chunk.index,
+        markdown=_fallback_clean(chunk.text),
+        success=False,
+        error="Translation failed after max retries",
+        prompt_tokens=total_prompt_tokens,
+        completion_tokens=total_completion_tokens,
+        cached_tokens=total_cached_tokens,
+        cost_usd=cost,
+    )
+
+
+async def translate_chunks(
+    chunks: list[Chunk],
+    font_stats: FontStats | None = None,
+    on_progress: callable = None,
+    api_key: str = "",
+    model: str = "",
+    source_lang: str = "en",
+    target_lang: str = "tr",
+) -> list[ProcessingResult]:
+    """Translate all chunks from source_lang to target_lang with formatting."""
+    api_key = api_key or DEFAULT_API_KEY
+    model = model or DEFAULT_MODEL
+
+    if not api_key or api_key.startswith("sk-or-YOUR"):
+        results = []
+        for chunk in chunks:
+            results.append(ProcessingResult(
+                chunk_index=chunk.index, markdown=_fallback_clean(chunk.text),
+                success=False, error="No API key — translation requires API key",
+            ))
+            if on_progress:
+                on_progress(len(results), len(chunks), chunk.index, False)
+        return results
+
+    system_prompt = _build_translation_prompt(source_lang, target_lang)
+    semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
+
+    font_prefix = ""
+    if font_stats:
+        hsizes = ', '.join(f'{s}pt' for s in font_stats.heading_sizes) if font_stats.heading_sizes else 'unknown'
+        font_prefix = f"Font info: body={font_stats.body_size}pt, headings={hsizes}.\\n"
+
+    # Pre-compute cross-chunk context from raw text
+    chunks_sorted = sorted(chunks, key=lambda c: c.index)
+    prev_contexts: dict[int, str] = {}
+    for i, chunk in enumerate(chunks_sorted):
+        if i > 0:
+            prev_chunk = chunks_sorted[i - 1]
+            prev_lines = prev_chunk.text.strip().split('\\n')
+            last_heading = ""
+            last_body = ""
+            for ln in prev_lines:
+                hm = re.match(r'\\[H[123]:\\s*(.*?)\\]', ln.strip())
+                if hm:
+                    last_heading = hm.group(0)
+                bm = re.match(r'\\[BODY:\\s*(.*?)\\]', ln.strip())
+                if bm:
+                    last_body = bm.group(1)[:100]
+            ctx_parts = [p for p in [last_heading, last_body] if p]
+            if ctx_parts:
+                prev_contexts[chunk.index] = '\\n'.join(ctx_parts)
+
+    results: list[ProcessingResult] = []
+
+    async with aiohttp.ClientSession() as session:
+        tasks = [
+            asyncio.create_task(
+                _call_openrouter_translate(
+                    session, chunk, semaphore, system_prompt,
+                    prev_contexts.get(chunk.index, ""),
+                    api_key=api_key, model=model,
+                    font_prefix=font_prefix)
+            )
+            for chunk in chunks_sorted
+        ]
+        for coro in asyncio.as_completed(tasks):
+            result = await coro
+            results.append(result)
+            if on_progress:
+                on_progress(len(results), len(chunks), result.chunk_index, result.success)
+
+    results.sort(key=lambda r: r.chunk_index)
+
+    total_prompt = sum(r.prompt_tokens for r in results)
+    total_completion = sum(r.completion_tokens for r in results)
+    total_cached = sum(r.cached_tokens for r in results)
+    total_cost = sum(r.cost_usd for r in results)
+    logger.info(
+        "Translation complete: %d chunks, tokens: %d prompt + %d completion (%d cached), cost: $%.4f",
+        len(results), total_prompt, total_completion, total_cached, total_cost,
+    )
+
+    return results
