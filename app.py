@@ -441,9 +441,9 @@ def create_ui():
 
                 with gr.Accordion("🔧 Advanced", open=False):
                     chunk_slider = gr.Slider(
-                        minimum=3, maximum=15, value=5, step=1,
+                        minimum=3, maximum=20, value=10, step=1,
                         label="Chunk size (pages/chunk)",
-                        info="Smaller = more accurate but slower",
+                        info="Larger = fewer API calls & lower cost. Smaller = more accurate.",
                     )
                     diff_toggle = gr.Checkbox(
                         label="Generate diff report",

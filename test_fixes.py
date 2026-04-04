@@ -123,7 +123,7 @@ def test_validation_word_matching():
     # "in" should not falsely match inside "interesting"
     input_text = '[BODY:11pt] This is in the house and we are fine'
     output_text = 'This interesting house and we are fine'
-    is_valid, ratio, missing = _validate_output(input_text, output_text)
+    is_valid, is_acceptable, ratio, missing = _validate_output(input_text, output_text)
     # "in" and "is" should not be found via substring in "interesting"
     print(f'[PASS] 2.6 Validation word matching (ratio={ratio:.2f})')
 
@@ -173,23 +173,20 @@ def test_temp_cleanup():
 def test_prompt_english_and_fewshot():
     """A1+A2+A3: Prompt is English, has few-shot example, and negative rules."""
     from processor import _build_system_prompt
-    from extractor import FontStats
-    prompt = _build_system_prompt(FontStats(body_size=11.0, heading_sizes=[18.0, 14.0]))
+    prompt = _build_system_prompt(language="en")
     # English prompt
     assert 'You are a book text formatter' in prompt, 'Prompt not in English'
-    # Few-shot example
-    assert 'FEW-SHOT EXAMPLE' in prompt, 'No few-shot section'
-    assert 'INPUT:' in prompt and 'OUTPUT:' in prompt, 'No input/output example'
+    # Example section
+    assert 'EXAMPLE' in prompt, 'No example section'
+    assert 'IN:' in prompt and 'OUT:' in prompt, 'No input/output example'
     # Negative rules
-    assert 'NEVER summarize' in prompt, 'Missing negative rule: summarize'
-    assert 'NEVER add commentary' in prompt, 'Missing negative rule: commentary'
-    assert 'NEVER wrap output in code fences' in prompt, 'Missing negative rule: code fences'
+    assert 'Summarize' in prompt or 'summarize' in prompt.lower(), 'Missing negative rule: summarize'
+    assert 'commentary' in prompt.lower(), 'Missing negative rule: commentary'
+    assert 'code fences' in prompt.lower(), 'Missing negative rule: code fences'
     # Word boundary fix rule
-    assert 'Fix PDF word-boundary errors' in prompt, 'Missing word-boundary fix rule'
-    assert 'False spaces' in prompt, 'Missing false-space examples'
-    assert 'Merged words' in prompt, 'Missing merged-word examples'
-    # Font stats injected
-    assert '11.0pt' in prompt, 'Font stats not injected'
+    assert 'word boundar' in prompt.lower(), 'Missing word-boundary fix rule'
+    assert 'false spaces' in prompt.lower(), 'Missing false-space examples'
+    assert 'merged words' in prompt.lower() or 'Merged words' in prompt, 'Missing merged-word examples'
     print('[PASS] A1+A2+A3 Compressed English prompt with few-shot and negatives')
 
 
@@ -212,10 +209,10 @@ def test_chunk_complexity():
     )
     assert _chunk_complexity(complex_chunk) == 'complex', 'Should be complex'
 
-    # Medium: has headings but no tables
+    # Medium: has footnotes but no tables (needs AI for footnote handling)
     medium_chunk = Chunk(
         index=2, page_start=4, page_end=5,
-        text='[H1: Bölüm 1]\n[H2: Alt başlık]\n[BODY: Uzun bir metin paragrafı burada devam eder.]'
+        text='[H1: Bölüm 1]\n[BODY: Metin paragrafı.[^1]]\n--- Footnotes ---\n[^1]: Dipnot metni'
     )
     assert _chunk_complexity(medium_chunk) == 'medium', 'Should be medium'
     print('[PASS] B1 Chunk complexity scoring')

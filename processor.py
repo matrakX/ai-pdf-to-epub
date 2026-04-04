@@ -44,85 +44,37 @@ COST_OUTPUT_PER_M = 0.40
 COST_CACHE_READ_PER_M = 0.025
 
 
-def _build_system_prompt(font_stats: FontStats | None = None, language: str = "en") -> str:
-    """Build system prompt adapted to the document's language."""
-
-    font_context = ""
-    if font_stats:
-        hsizes = ', '.join(f'{s}pt' for s in font_stats.heading_sizes) if font_stats.heading_sizes else 'unknown'
-        font_context = f"""
-Document font analysis:
-- Body font: {font_stats.body_size}pt (normal paragraphs)
-- Heading sizes (large→small): {hsizes}
-- Anything larger than body = heading. Determine level by relative size.
-"""
+def _build_system_prompt(language: str = "en") -> str:
+    """Build system prompt adapted to the document's language.
+    Font context is NOT included here — it goes in the user message for better cache hits."""
 
     return f"""\
-You are a book text formatter. Convert annotated raw text extracted from PDF into clean Markdown for a professional e-book.
-The document language is: {language}
-{font_context}
+You are a book text formatter. Convert annotated PDF text into clean Markdown. Language: {language}
+
 ## RULES
+1. Preserve all text verbatim. Only allowed change: fix word boundaries (rule 10).
+2. `[H1:...]`→`#`, `[H2:...]`→`##`, `[H3:...]`→`###`, `[BODY:...]`→paragraph.
+3. Remove all semantic tags, `--- Page N ---`, `--- Footnotes ---` lines from output.
+4. Preserve **bold**, *italic*, `[IMAGE:...]`, `[^N]` refs/defs, table content (remove `[TABLE]` tags).
+5. Merge broken lines of same sentence into one paragraph. Single blank line between paragraphs.
+6. Clean header/footer remnants. Preserve all Unicode/diacritics.
+7. Scene breaks→`---`. Epigraphs/letters→blockquote. Lists→Markdown lists.
+8. Centered text (poetry)→separate lines with two trailing spaces.
+9. Dialogue lines starting with dash→separate paragraphs.
+10. **Fix word boundaries**: false spaces ("imp ortant"→"important") and merged words ("theworld"→"the world"). Use {language} knowledge. Never change actual words.
 
-1. **Preserve all text verbatim** — do not summarize, paraphrase, or reorder. The ONLY text modification allowed is fixing word boundaries (rule 15).
-2. Map semantic tags to headings: `[H1:...]` → `#`, `[H2:...]` → `##`, `[H3:...]` → `###`, `[BODY:...]` → plain paragraph.
-3. If no semantic tags, use font size (body={font_stats.body_size if font_stats else 11}pt; larger=heading).
-4. Preserve inline Markdown (**bold**, *italic*) as-is.
-5. Remove all `[H1:...]`, `[H2:...]`, `[H3:...]`, `[BODY:...]` tags from output.
-6. Remove `--- Page N ---` lines.
-7. Keep `[IMAGE:filename.ext]` lines unchanged.
-8. Keep table content from `[TABLE]...[/TABLE]` blocks; remove the `[TABLE]`/`[/TABLE]` tags.
-9. Keep footnote refs `[^N]` and definitions `[^N]: text` unchanged.
-10. Remove `--- Footnotes ---` lines.
-11. Clean header/footer remnants.
-12. Single blank line between paragraphs.
-13. Merge short broken lines that belong to the same sentence into one paragraph.
-14. Preserve all Unicode characters and diacritics exactly as they appear.
-15. **Fix PDF word-boundary errors** — PDF extraction often produces broken words. You MUST fix these:
-    - **False spaces** (space inserted inside a word): e.g. "imp ortant" → "important", "beau tiful" → "beautiful"
-    - **Merged words** (missing space between words): e.g. "theworld" → "the world", "7meters" → "7 meters"
-    - Use your knowledge of the document language ({language}) to determine correct word boundaries.
-    - Do NOT change any actual words — only fix spacing.
+## NEVER
+- Summarize, paraphrase, reorder, translate, or add commentary.
+- Wrap in code fences. Drop footnotes/tables/images.
 
-## ADVANCED FORMATTING
-
-16. Scene/section breaks (`***`, `* * *`, `---`) → `---` (horizontal rule).
-17. Epigraphs (short italic quote after chapter heading with author attribution) → blockquote.
-18. Centered text (poetry, dedications) → keep each line separate with two trailing spaces.
-19. Letters/notes (date, salutation, signature) → blockquote.
-20. Numbered/bulleted lists → proper Markdown lists.
-21. Dialogue lines starting with dash → keep as separate paragraphs.
-
-## NEGATIVE RULES — NEVER DO THESE
-
-- NEVER summarize or shorten any paragraph.
-- NEVER add commentary, explanations, or notes (e.g. "Here is the formatted text:").
-- NEVER wrap output in code fences (```).
-- NEVER translate or change language of any text.
-- NEVER reorder paragraphs or sections.
-- NEVER drop footnotes, tables, or image references.
-- NEVER change actual words — only fix spacing between/within words (rule 15).
-
-## FEW-SHOT EXAMPLE
-
-INPUT:
-[H1: Chapter One]
-[BODY: This book explores the **greatest challenges** of our mo dern world. The author has exa mined the process of *social change* in detail.]
-[BODY: The secondparagraph continues here.[^1]]
---- Footnotes ---
-[^1]: For more information on this topic, see page 42.
-
-OUTPUT:
+## EXAMPLE
+IN: `[H1: Chapter One]` `[BODY: The mo dern world has **great** challenges.[^1]]`
+OUT:
 # Chapter One
 
-This book explores the **greatest challenges** of our modern world. The author has examined the process of *social change* in detail.
+The modern world has **great** challenges.[^1]
 
-The second paragraph continues here.[^1]
-
-[^1]: For more information on this topic, see page 42.
-
-## OUTPUT FORMAT
-
-Produce only clean Markdown. No explanations, no code fences.\
+Output only clean Markdown.\
 """
 
 
@@ -179,7 +131,7 @@ def _extract_sentences(text: str) -> list[str]:
     return sentences
 
 
-def _validate_output(input_text: str, output_text: str) -> tuple[bool, float, list[str]]:
+def _validate_output(input_text: str, output_text: str) -> tuple[bool, bool, float, list[str]]:
     input_words = _extract_raw_words(input_text)
     output_words = _extract_raw_words(output_text)
     if not input_words:
@@ -208,7 +160,9 @@ def _validate_output(input_text: str, output_text: str) -> tuple[bool, float, li
 
     # More lenient thresholds: word boundaries may shift count by ±15%
     is_valid = word_ratio >= 0.70 and word_ratio <= 1.40 and len(missing) == 0
-    return is_valid, word_ratio, missing
+    # "Good enough" — skip retry if ratio is close
+    is_acceptable = word_ratio >= 0.85 and word_ratio <= 1.25 and len(missing) <= 1
+    return is_valid, is_acceptable, word_ratio, missing
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -274,13 +228,14 @@ def _chunk_complexity(chunk: Chunk) -> str:
     if has_table and heading_levels >= 2:
         return "complex"
 
-    # Simple: only BODY tags, no special elements
+    # Simple: headings + body only, no tables/footnotes/images
+    # Fallback handles [H1:]→#, [BODY:]→paragraph perfectly
     if not has_table and not has_footnote and not has_image and body_tags > 0:
-        # Check if it's mostly plain text (all lines are BODY)
-        non_body = re.sub(r'\[BODY:[^\]]*\]', '', text)
+        non_body = re.sub(r'\[(?:BODY|H[123]):[^\]]*\]', '', text)
         non_body = re.sub(r'---\s*(?:Sayfa|Page)\s*\d*\s*---', '', non_body)
         non_body = re.sub(r'\s+', '', non_body)
-        if len(non_body) < 50 and not has_headings:
+        # Allow headings — fallback converts them correctly
+        if len(non_body) < 50:
             return "simple"
 
     return "medium"
@@ -453,6 +408,7 @@ async def _call_openrouter(
     prev_context: str = "",
     api_key: str = "",
     model: str = "",
+    **kwargs,
 ) -> ProcessingResult:
 
     # B1: Check complexity — simple chunks skip AI
@@ -468,6 +424,9 @@ async def _call_openrouter(
             complexity="simple",
             structural_warnings=struct_warnings,
         )
+
+    # Font context passed via closure from process_chunks
+    font_prefix = kwargs.get("font_prefix", "")
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -532,7 +491,7 @@ async def _call_openrouter(
     if prev_context:
         context_prefix = f"[CONTEXT FROM PREVIOUS SECTION]\n{prev_context}\n[END CONTEXT]\n\n"
 
-    user_msg = f"{context_prefix}Convert the following annotated PDF text to clean Markdown (pages {chunk.page_start}-{chunk.page_end}):\n\n{chunk.text}"
+    user_msg = f"{font_prefix}{context_prefix}Convert the following annotated PDF text to clean Markdown (pages {chunk.page_start}-{chunk.page_end}):\n\n{chunk.text}"
 
     async with semaphore:
         for attempt in range(MAX_RETRIES):
@@ -567,7 +526,7 @@ async def _call_openrouter(
             content = _normalize_markdown(content)
 
             # Validate
-            is_valid, word_ratio, missing = _validate_output(chunk.text, content)
+            is_valid, is_acceptable, word_ratio, missing = _validate_output(chunk.text, content)
 
             # D2: Structural validation
             struct_warnings = _validate_structure(content)
@@ -576,6 +535,20 @@ async def _call_openrouter(
                 cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
                 if struct_warnings:
                     logger.warning("Chunk %d structure: %s", chunk.index, "; ".join(struct_warnings))
+                return ProcessingResult(
+                    chunk_index=chunk.index, markdown=content,
+                    success=True, word_ratio=word_ratio, validated=True,
+                    prompt_tokens=total_prompt_tokens,
+                    completion_tokens=total_completion_tokens,
+                    cached_tokens=total_cached_tokens,
+                    cost_usd=cost,
+                    complexity=complexity,
+                    structural_warnings=struct_warnings,
+                )
+
+            # "Good enough" — accept without expensive retry
+            if is_acceptable:
+                cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
                 return ProcessingResult(
                     chunk_index=chunk.index, markdown=content,
                     success=True, word_ratio=word_ratio, validated=True,
@@ -607,7 +580,7 @@ async def _call_openrouter(
                 content2, error2 = await _single_call(messages2)
                 if content2:
                     content2 = _normalize_markdown(content2)
-                    is_valid2, word_ratio2, _ = _validate_output(chunk.text, content2)
+                    is_valid2, _, word_ratio2, _ = _validate_output(chunk.text, content2)
                     if word_ratio2 > word_ratio:
                         content, word_ratio, is_valid = content2, word_ratio2, is_valid2
                         struct_warnings = _validate_structure(content)
@@ -712,8 +685,14 @@ async def process_chunks(
                 on_progress(len(results), len(chunks), chunk.index, False)
         return results
 
-    system_prompt = _build_system_prompt(font_stats, language)
+    system_prompt = _build_system_prompt(language)
     semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
+
+    # Font context goes in user message (not system) for better cache hits
+    font_prefix = ""
+    if font_stats:
+        hsizes = ', '.join(f'{s}pt' for s in font_stats.heading_sizes) if font_stats.heading_sizes else 'unknown'
+        font_prefix = f"Font info: body={font_stats.body_size}pt, headings={hsizes}. Larger than body=heading.\n"
 
     # B3: Cross-chunk context — extract from raw input text (no waiting needed)
     # Pre-compute context from each chunk's raw text so all chunks launch concurrently
@@ -744,7 +723,8 @@ async def process_chunks(
             asyncio.create_task(
                 _call_openrouter(session, chunk, semaphore, system_prompt,
                                  prev_contexts.get(chunk.index, ""),
-                                 api_key=api_key, model=model)
+                                 api_key=api_key, model=model,
+                                 font_prefix=font_prefix)
             )
             for chunk in chunks_sorted
         ]
