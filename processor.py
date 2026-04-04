@@ -800,6 +800,52 @@ Output only translated clean Markdown.\
 """
 
 
+def _build_bilingual_prompt(source_lang: str, target_lang: str) -> str:
+    """Build system prompt for bilingual paragraph-by-paragraph output."""
+    return f"""\
+You are a professional book translator. Process annotated PDF text from {source_lang} and produce bilingual Markdown: each body paragraph shows the original text as a blockquote followed by its {target_lang} translation.
+
+## FORMAT
+For each `[BODY:...]` paragraph:
+1. Output the cleaned original {source_lang} text as a blockquote (> prefix)
+2. Output the {target_lang} translation as a normal paragraph
+3. Blank line between pairs
+
+Headings (`[H1/H2/H3:...]`): translate to {target_lang} ONLY using # / ## / ###. Do NOT duplicate headings.
+
+Example output:
+# Translated Heading
+
+> Original first paragraph in {source_lang}.
+
+Translated first paragraph in {target_lang}.
+
+> Original second paragraph.
+
+Translated second paragraph.
+
+## RULES
+1. `[H1:...]`→`#`, `[H2:...]`→`##`, `[H3:...]`→`###` — translate heading text to {target_lang}.
+2. `[BODY:...]`→blockquote (cleaned original) + paragraph (translation).
+3. Remove all semantic tags, `--- Page N ---`, `--- Footnotes ---` lines.
+4. Preserve **bold**, *italic*. Keep `[IMAGE:...]` unchanged (no blockquote). Translate footnote text, keep `[^N]` refs.
+5. Remove `[TABLE]`/`[/TABLE]` tags, translate table content (no blockquote for tables).
+6. Merge broken lines. Fix false spaces and merged words in original text.
+7. Scene breaks→`---`. Lists→Markdown lists (original + translation).
+8. Proper nouns: keep original form.
+9. Translate idioms naturally, NOT word-for-word.
+10. One source paragraph = one blockquote + one translated paragraph. Do NOT merge or split.
+
+## NEVER
+- Skip any paragraph or its translation pair.
+- Add translator notes or commentary.
+- Wrap in code fences.
+- Put headings in blockquotes.
+
+Output only bilingual Markdown.\
+"""
+
+
 async def _call_openrouter_translate(
     session: aiohttp.ClientSession,
     chunk: Chunk,
@@ -910,6 +956,7 @@ async def _call_openrouter_translate(
             struct_warnings = _validate_structure(content)
 
             # Translation validation: paragraph count + minimum length
+            is_bilingual = kwargs.get("bilingual", False)
             input_paras = [p.strip() for p in re.split(r'\\n\\s*\\n', chunk.text)
                            if p.strip() and not re.match(r'---\\s*(?:Page|Sayfa)', p.strip())]
             output_paras = [p.strip() for p in re.split(r'\\n\\s*\\n', content) if p.strip()]
@@ -917,8 +964,11 @@ async def _call_openrouter_translate(
 
             cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
 
+            # Bilingual mode produces ~2x paragraphs (original blockquote + translation)
+            min_ratio, max_ratio = (1.2, 3.5) if is_bilingual else (0.5, 1.8)
+
             # Accept if paragraph count is reasonable and content is substantial
-            if 0.5 <= para_ratio <= 1.8 and len(content) > len(chunk.text) * 0.2:
+            if min_ratio <= para_ratio <= max_ratio and len(content) > len(chunk.text) * 0.2:
                 return ProcessingResult(
                     chunk_index=chunk.index,
                     markdown=content,
@@ -973,8 +1023,10 @@ async def translate_chunks(
     model: str = "",
     source_lang: str = "en",
     target_lang: str = "tr",
+    **kwargs,
 ) -> list[ProcessingResult]:
-    """Translate all chunks from source_lang to target_lang with formatting."""
+    """Translate all chunks from source_lang to target_lang with formatting.
+    Pass bilingual=True for bilingual paragraph-by-paragraph output."""
     api_key = api_key or DEFAULT_API_KEY
     model = model or DEFAULT_MODEL
 
@@ -989,7 +1041,11 @@ async def translate_chunks(
                 on_progress(len(results), len(chunks), chunk.index, False)
         return results
 
-    system_prompt = _build_translation_prompt(source_lang, target_lang)
+    bilingual = kwargs.get("bilingual", False)
+    if bilingual:
+        system_prompt = _build_bilingual_prompt(source_lang, target_lang)
+    else:
+        system_prompt = _build_translation_prompt(source_lang, target_lang)
     semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
 
     font_prefix = ""
@@ -1026,7 +1082,8 @@ async def translate_chunks(
                     session, chunk, semaphore, system_prompt,
                     prev_contexts.get(chunk.index, ""),
                     api_key=api_key, model=model,
-                    font_prefix=font_prefix)
+                    font_prefix=font_prefix,
+                    bilingual=bilingual)
             )
             for chunk in chunks_sorted
         ]
