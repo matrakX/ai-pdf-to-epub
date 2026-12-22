@@ -2,22 +2,21 @@
 
 [English](README.md) · [Türkçe](README.tr.md) · [Changelog](CHANGELOG.md)
 
-[![Tests](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/tests.yml/badge.svg)](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/tests.yml) [![Desktop](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/desktop.yml/badge.svg)](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/desktop.yml)
 
 Metni seçilebilen PDF’leri bilgisayarında EPUB 3’e dönüştür. Önce beş sayfayı dene, okuyucuda kontrol et ve ardından kitabın tamamını işle. Temel dönüşüm için hesap veya API anahtarı gerekmez.
 
-**[İndir](https://github.com/matrakX/ai-pdf-to-epub/releases) · [Sorun bildir](https://github.com/matrakX/ai-pdf-to-epub/issues/new)**
+**[İndir](https://github.com/matrakX/ai-pdf-to-epub/releases/tag/v1.0.0-beta.1) · [Sorun bildir](https://github.com/matrakX/ai-pdf-to-epub/issues/new)**
 
 ![Türkçe arayüz ve örnek kitap](docs/tr.png)
 
-## Kurulum
+## Masaüstü ön sürümü
 
 Sürümler sayfasından bilgisayarına uygun dosyayı seç. GitHub’a giriş yaptıysan başarılı bir [Desktop derlemesinin](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/desktop.yml) Artifacts bölümünden de indirebilirsin. ZIP indirdiysen önce arşivi aç.
 
 - **Windows x64** — Setup.exe dosyasını çalıştır. Başlat menüsünden PDF to EPUB’ı aç.
 - **Mac** — Bu Mac Hakkında bölümünde işlemciyi kontrol et. Apple Silicon için arm64, Intel için x86_64 seç. DMG dosyasını açıp uygulamayı Applications klasörüne sürükle.
 
-Paketler imzasızdır. İşletim sistemi açılışı engellerse aşağıdaki kaynak kod kurulumu kullanılabilir. Dönüşüm boyunca başlatıcı penceresini açık tut. Kapatmadan önce çıktıyı indir.
+Mac paketleri deneyseldir ve Mac’te açılışları doğrulanmadı. İlk çalıştırma Python ve uygulamayı `~/Library/Application Support/PDF to EPUB` altına çıkarır. Paketler imzasızdır. İşletim sistemi açılışı engellerse aşağıdaki kaynak kod kurulumu kullanılabilir. Dönüşüm boyunca başlatıcı penceresini açık tut. Kapatmadan önce çıktıyı indir.
 
 ## İlk kitap
 

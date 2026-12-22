@@ -2,22 +2,21 @@
 
 [English](README.md) · [Türkçe](README.tr.md) · [Changelog](CHANGELOG.md)
 
-[![Tests](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/tests.yml/badge.svg)](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/tests.yml) [![Desktop](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/desktop.yml/badge.svg)](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/desktop.yml)
 
 Turn text-based PDFs into reflowable EPUB 3 books on your computer. Try five pages, check the text in the built-in reader, then convert the whole book. Basic conversion needs no account or API key.
 
-**[Downloads](https://github.com/matrakX/ai-pdf-to-epub/releases) · [Report a problem](https://github.com/matrakX/ai-pdf-to-epub/issues/new)**
+**[Downloads](https://github.com/matrakX/ai-pdf-to-epub/releases/tag/v1.0.0-beta.1) · [Report a problem](https://github.com/matrakX/ai-pdf-to-epub/issues/new)**
 
 ![English workspace with the Harbour Light sample in the EPUB reader](docs/en.png)
 
-## Desktop
+## Desktop beta
 
 Choose the package for your computer from Releases, or use the artifacts from a successful [Desktop build](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/desktop.yml) while signed into GitHub. Extract the ZIP first if you downloaded an artifact.
 
 - **Windows x64** — Run Setup.exe and open PDF to EPUB from Start.
 - **Mac** — Check About This Mac. Choose arm64 for Apple silicon or x86_64 for Intel. Open the DMG and drag PDF to EPUB into Applications.
 
-Builds are unsigned. Windows or macOS may block them. Use the source instructions below if you cannot run the installer. Keep the launcher open while converting. Download your files before choosing Quit.
+The macOS packages are experimental and have not been launched on a Mac. The first start extracts Python and the app to `~/Library/Application Support/PDF to EPUB`. Builds are unsigned. Windows or macOS may block them. Use the source instructions below if you cannot run the installer. Keep the launcher open while converting. Download your files before choosing Quit.
 
 ## First book
 
