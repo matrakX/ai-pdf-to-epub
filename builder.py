@@ -48,10 +48,7 @@ def _i18n(language: str, key: str) -> str:
 
 def _is_chapter_empty(md_text: str) -> bool:
     """Check if a chapter's markdown content is effectively empty."""
-    stripped = re.sub(r'^#{1,3}\s+.*$', '', md_text, flags=re.MULTILINE)  # remove headings
-    stripped = re.sub(r'\[IMAGE:[^\]]+\]', '', stripped)  # remove image tags
-    stripped = re.sub(r'\s+', ' ', stripped).strip()
-    return len(stripped) < 10
+    return not md_text.strip()
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -304,71 +301,27 @@ def _split_by_pdf_toc(
     if not pdf_toc or len(pdf_toc) < 2:
         return None
 
-    # We need to map TOC page numbers to approximate positions in the text.
-    # Strategy: split text by "--- Sayfa N ---" markers (already stripped by AI,
-    # but we might have them in raw fallback). Alternatively, split by H1/H2
-    # headings and try to match TOC titles.
-
-    # Try matching TOC titles to headings in the markdown
-    chapters = []
-    remaining = md_text
-
-    for i, (level, title, page) in enumerate(pdf_toc):
-        if level > 2:
-            continue  # Only use level 1 and 2 for chapter splitting
-
-        # Search for this title in the markdown (heading lines only)
-        escaped_title = re.escape(title)
-        # Only match heading lines to avoid false matches in body text
-        pattern = rf'^#{{1,3}}\s+{escaped_title}\s*$'
-        found = False
-        match = re.search(pattern, remaining, re.MULTILINE | re.IGNORECASE)
-        if match:
-                # Split here
-                before = remaining[:match.start()].strip()
-                if before and chapters:
-                    chapters[-1] = (chapters[-1][0], chapters[-1][1] + "\n\n" + before, chapters[-1][2])
-                elif before:
-                    chapters.append((_i18n(language, "preamble"), before, 1))
-
-                # Capture content from match point (title included)
-                remaining = remaining[match.start():]
-                chapters.append((title, remaining, level))
-                remaining = ""  # will be overwritten below
-                found = True
-
-        if not found and i == 0:
-            # First TOC entry not found — TOC might not match content well
+    # Match in order, including repeated titles. A partial match would silently
+    # bury the remaining headings, so defer to Markdown when any entry is missing.
+    entries = [(level, title) for level, title, _ in pdf_toc if level <= 2]
+    headings = iter(re.finditer(r"^#{1,3}[ \t]+(.+?)\s*$", md_text, re.MULTILINE))
+    positions = []
+    for level, title in entries:
+        match = next((m for m in headings if m[1].strip().casefold() == title.strip().casefold()), None)
+        if not match:
             return None
-
-    # Properly redistribute content: each chapter gets text up to the next chapter
-    # Currently each chapter has all remaining text from its start; trim to next chapter
-    final_chapters = []
-    for i, (title, content, level) in enumerate(chapters):
-        if i + 1 < len(chapters):
-            next_title = chapters[i + 1][0]
-            next_escaped = re.escape(next_title)
-            # Only match heading lines to avoid cutting at body text mentions
-            p = rf'^#{{1,3}}\s+{next_escaped}\s*$'
-            m = re.search(p, content, re.MULTILINE | re.IGNORECASE)
-            if m and m.start() > 0:
-                content = content[:m.start()].strip()
-        final_chapters.append((title, content.strip(), level))
-
-    # Append remaining text to last chapter
-    if final_chapters and remaining.strip():
-        last = final_chapters[-1]
-        final_chapters[-1] = (last[0], last[1] + "\n\n" + remaining.strip(), last[2])
-    elif remaining.strip():
-        final_chapters.append((_i18n(language, "content"), remaining.strip(), 1))
-
-    # Filter out empty chapters
-    final_chapters = [(t, c, l) for t, c, l in final_chapters if not _is_chapter_empty(c)]
-
-    if len(final_chapters) < 2:
+        positions.append(match.start())
+    if len(positions) < 2:
         return None
 
-    return final_chapters
+    chapters = []
+    intro = md_text[:positions[0]].strip()
+    if intro:
+        chapters.append((_i18n(language, "preamble"), intro, 1))
+    positions.append(len(md_text))
+    for (level, title), start, end in zip(entries, positions, positions[1:]):
+        chapters.append((title, md_text[start:end].strip(), level))
+    return chapters
 
 
 def _split_by_headings(md_text: str, language: str = "en") -> list[tuple[str, str, int]]:
@@ -385,8 +338,9 @@ def _split_by_headings(md_text: str, language: str = "en") -> list[tuple[str, st
                 end = min(idx + 4000, len(text))
                 if end < len(text):
                     brk = text.rfind("\n\n", idx, end)
-                    if brk > idx:
-                        end = brk + 2
+                    if brk <= idx:
+                        brk = text.find("\n\n", end)
+                    end = brk + 2 if brk > idx else len(text)
                 chapters.append((f"{_i18n(language, 'chapter')} {ch_num}", text[idx:end].strip(), 1))
                 idx, ch_num = end, ch_num + 1
         else:
@@ -602,6 +556,13 @@ def build_epub(
     # Cover — detect actual image format after optimization
     if cover_image:
         cover_image = _optimize_image(cover_image, max_width=1200, quality=85)
+        if not cover_image.startswith((b"\xff\xd8\xff", b"\x89PNG")):
+            from io import BytesIO
+            from PIL import Image
+            with Image.open(BytesIO(cover_image)) as image:
+                buffer = BytesIO()
+                image.convert("RGBA").save(buffer, "PNG")
+                cover_image = buffer.getvalue()
         # Detect format from magic bytes
         if cover_image[:3] == b'\xff\xd8\xff':
             cover_filename = "images/cover.jpg"
@@ -611,19 +572,39 @@ def build_epub(
 
     # Embedded images — optimize
     if images:
-        for filename, img_bytes in images.items():
-            img_bytes = _optimize_image(img_bytes, max_width=1200, quality=80)
-            ext = Path(filename).suffix.lower()
-            media_type = {
-                ".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
-                ".gif": "image/gif", ".webp": "image/webp", ".svg": "image/svg+xml",
-            }.get(ext, "image/png")
+        from io import BytesIO
+        from PIL import Image
+
+        renamed = {}
+        for index, (original, data) in enumerate(images.items()):
+            img_bytes = _optimize_image(data, max_width=1200, quality=80)
+            if original.lower().endswith(".svg") and b"<svg" in data[:1024]:
+                ext, media_type = ".svg", "image/svg+xml"
+            else:
+                with Image.open(BytesIO(img_bytes)) as img:
+                    fmt = img.format
+                    if fmt in {"JPEG", "PNG", "GIF", "WEBP"}:
+                        ext = ".jpg" if fmt == "JPEG" else "." + fmt.lower()
+                        media_type = Image.MIME[fmt]
+                    else:
+                        buf = BytesIO()
+                        img.convert("RGBA").save(buf, "PNG")
+                        img_bytes = buf.getvalue()
+                        ext, media_type = ".png", "image/png"
+            filename = f"figure_{index:04d}{ext}"
+            renamed[original] = filename
             book.add_item(epub.EpubItem(
                 uid=f"img_{filename.replace('.', '_')}",
                 file_name=f"images/{filename}",
                 media_type=media_type,
                 content=img_bytes,
             ))
+
+        markdown_text = re.sub(
+            r"\[IMAGE:([^\]]+)\]",
+            lambda m: f"[IMAGE:{renamed[m[1]]}]",
+            markdown_text,
+        )
 
     # Title page (epub:type="titlepage")
     title_html = (

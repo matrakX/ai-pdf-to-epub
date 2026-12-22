@@ -10,19 +10,20 @@ Features:
   - Token/cost tracking per chunk and total
   - Enhanced heading-aware fallback
   - Structural validation (markdown syntax, tables, footnotes)
-  - Word-count + sentence spot-check validation
+  - Full text and image sequence validation
   - Auto-retry with explicit loss warning on failure
 """
 
 import asyncio
+import jobs
+from dataclasses import replace
 import aiohttp
 import os
 import re
-import random
 import logging
 from dataclasses import dataclass, field
 from dotenv import load_dotenv
-from extractor import Chunk, FontStats
+from extractor import Chunk, FontStats, repair_boundaries
 
 load_dotenv()
 
@@ -30,13 +31,12 @@ logger = logging.getLogger(__name__)
 
 # Defaults — can be overridden at runtime via process_chunks() parameters
 DEFAULT_API_KEY = os.getenv("OPENROUTER_API_KEY", "")
-DEFAULT_MODEL = os.getenv("OPENROUTER_MODEL", "google/gemini-2.5-flash-lite")
+DEFAULT_MODEL = os.getenv("OPENROUTER_MODEL") or "deepseek/deepseek-v4.1-flash"
 OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
-MAX_CONCURRENCY = 5
-MAX_RETRIES = 3
+MAX_CONCURRENCY = 2
+MAX_RETRIES = 2
 TEMPERATURE = 0.1
 WORD_LOSS_THRESHOLD = 0.80
-SENTENCE_SAMPLE_COUNT = 5
 
 # Cost per million tokens (USD) — approximate, varies by model
 COST_INPUT_PER_M = 0.10
@@ -93,7 +93,7 @@ class ProcessingResult:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0
-    cost_usd: float = 0.0
+    cost_usd: float | None = 0.0
     complexity: str = "medium"
     structural_warnings: list[str] = field(default_factory=list)
 
@@ -102,72 +102,37 @@ class ProcessingResult:
 # Validation
 # ═══════════════════════════════════════════════════════════════════════════
 
-def _extract_raw_words(text: str) -> list[str]:
-    cleaned = re.sub(r'\[(?:H[123]|BODY):[^\]]*\]', '', text)
-    cleaned = re.sub(r'\[\d+\.?\d*pt[^\]]*\]', '', cleaned)
-    cleaned = re.sub(r'---\s*(?:Sayfa|Dipnotlar)\s*\d*\s*---', '', cleaned)
-    cleaned = re.sub(r'\[IMAGE:[^\]]+\]', '', cleaned)
-    cleaned = re.sub(r'\[/?TABLE\]', '', cleaned)
-    cleaned = re.sub(r'\[\^\d+\](?::[^\n]+)?', '', cleaned)
-    cleaned = re.sub(r'[#*_`>\-|]', '', cleaned)
-    return [w.lower() for w in cleaned.split() if len(w) >= 2]
-
-
-def _extract_sentences(text: str) -> list[str]:
-    cleaned = re.sub(r'\[(?:H[123]|BODY):[^\]]*\]', '', text)
-    cleaned = re.sub(r'\[\d+\.?\d*pt[^\]]*\]', '', cleaned)
-    cleaned = re.sub(r'---\s*(?:Sayfa|Dipnotlar)\s*\d*\s*---', '', cleaned)
-    cleaned = re.sub(r'\[IMAGE:[^\]]+\]', '', cleaned)
-    cleaned = re.sub(r'\[/?TABLE\]', '', cleaned)
-    raw_sentences = re.split(r'[.!?]', cleaned)
-    sentences = []
-    for s in raw_sentences:
-        words = s.strip().split()
-        if len(words) >= 8:
-            core = ' '.join(words[2:-1]) if len(words) > 5 else ' '.join(words)
-            core = re.sub(r'[#*_`>\-|]', '', core).strip()
-            if len(core) > 15:
-                sentences.append(core.lower())
-    return sentences
+def _images(text):
+    return re.findall(r"\[IMAGE:([^\]]+)\]", text)
 
 
 def _validate_output(input_text: str, output_text: str) -> tuple[bool, bool, float, list[str]]:
-    input_words = _extract_raw_words(input_text)
-    output_words = _extract_raw_words(output_text)
-    if not input_words:
-        return True, 1.0, []
+    """Compare the entire sequence, including repeats, digits and short words."""
+    source = _fallback_clean(input_text)
 
-    # Word ratio — allow more flexibility since AI fixes word boundaries
-    # (splitting merged words increases count, merging false-split decreases)
-    word_ratio = len(output_words) / len(input_words)
+    def letters(text):
+        return re.sub(r"[\W_]", "", text.casefold())
 
-    input_sentences = _extract_sentences(input_text)
-    # For sentence check, compare character sequences (space-insensitive)
-    # This prevents false negatives from word-boundary corrections
-    output_nospace = re.sub(r'\s+', '', ' '.join(output_words))
-    missing = []
-    sample = random.sample(input_sentences, min(SENTENCE_SAMPLE_COUNT, len(input_sentences))) if input_sentences else []
-    for sentence in sample:
-        sentence_nospace = re.sub(r'\s+', '', sentence)
-        if sentence_nospace in output_nospace:
-            continue
-        # Fallback: word overlap check
-        sentence_words = sentence.split()
-        output_word_set = set(output_words)
-        found_count = sum(1 for w in sentence_words if w in output_word_set)
-        if found_count < len(sentence_words) * 0.6:
-            missing.append(sentence[:80])
+    expected, actual = letters(source), letters(output_text)
+    ratio = len(actual) / len(expected) if expected else float(not actual)
+    # Do not let formatting introduce new breaks inside intact source words.
+    # Keep a space-insensitive comparison for legitimate joins.
+    def boundaries(text):
+        offset = 0
+        positions = set()
+        for token in text.casefold().split():
+            positions.add(offset)
+            offset += len(letters(token))
+        return positions
 
-    # More lenient thresholds: word boundaries may shift count by ±15%
-    is_valid = word_ratio >= 0.70 and word_ratio <= 1.40 and len(missing) == 0
-    # "Good enough" — skip retry if ratio is close
-    is_acceptable = word_ratio >= 0.85 and word_ratio <= 1.25 and len(missing) <= 1
-    return is_valid, is_acceptable, word_ratio, missing
+    def protected(text):
+        return re.findall(r"\b(?:bir\s+de|her\s+şey)\b", re.sub(r"\s+", " ", text.casefold()))
 
+    valid = (protected(source) == protected(output_text)
+             and expected == actual and _images(source) == _images(output_text)
+             and boundaries(output_text) <= boundaries(source) | {len(expected)})
+    return valid, valid, ratio, [] if valid else ["Text or image sequence differs"]
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Fallback cleanup
-# ═══════════════════════════════════════════════════════════════════════════
 
 def _fallback_clean(text: str) -> str:
     """Heading-aware fallback when AI fails. Converts tags to Markdown headings."""
@@ -180,6 +145,14 @@ def _fallback_clean(text: str) -> str:
             continue
         # Remove [TABLE]/[/TABLE] tags
         stripped = re.sub(r'\[/?TABLE\]', '', stripped)
+        tagged = re.match(r'^\[(H[123]|BODY):\d+(?:\.\d+)?pt[^\]]*\]\s*(.*)$', stripped)
+        if tagged:
+            kind, body = tagged.groups()
+            prefix = "" if kind == "BODY" else "#" * int(kind[1]) + " "
+            if out and out[-1]:
+                out.append("")
+            out.append(prefix + body)
+            continue
         # Convert heading tags to Markdown headings
         h1 = re.match(r'\[H1:\s*(.*?)\]', stripped)
         if h1:
@@ -204,7 +177,7 @@ def _fallback_clean(text: str) -> str:
 
     result = '\n'.join(out)
     result = re.sub(r'\n{3,}', '\n\n', result)
-    return result.strip()
+    return repair_boundaries(result.strip())
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -388,8 +361,11 @@ def _validate_structure(markdown: str) -> list[str]:
 # API call with validation + retry + token tracking
 # ═══════════════════════════════════════════════════════════════════════════
 
-def _calculate_cost(prompt_tokens: int, completion_tokens: int, cached_tokens: int) -> float:
-    """Calculate cost in USD from token counts."""
+def _calculate_cost(prompt_tokens: int, completion_tokens: int, cached_tokens: int,
+                    model: str = "google/gemini-2.5-flash-lite") -> float | None:
+    """Use the bundled estimate only for the model it describes."""
+    if model != "google/gemini-2.5-flash-lite":
+        return None
     # Cached tokens are billed at cache read rate, rest at normal input rate
     normal_input = prompt_tokens - cached_tokens
     cost = (
@@ -398,6 +374,152 @@ def _calculate_cost(prompt_tokens: int, completion_tokens: int, cached_tokens: i
         (completion_tokens / 1_000_000) * COST_OUTPUT_PER_M
     )
     return round(cost, 6)
+
+
+def _usage(body, model):
+    usage = body.get("usage") or {}
+    prompt = usage.get("prompt_tokens") or 0
+    completion = usage.get("completion_tokens") or 0
+    cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens") or 0
+    charge = usage.get("cost")
+    if charge is None and usage:
+        charge = _calculate_cost(prompt, completion, cached, model)
+    return prompt, completion, cached, charge
+
+
+def cost_summary(results: list[ProcessingResult]) -> str:
+    if any(r.cost_usd is None for r in results):
+        return ""
+    return f", estimated cost: ${sum(r.cost_usd for r in results):.4f}"
+
+
+def _budget(text, model, mode):
+    factor = {"convert": .85, "translate": 1.15, "bilingual": 1.9}[mode]
+    options = {"max_tokens": min(12000, 384 + int(len(text) * factor))}
+    if model.startswith("deepseek/deepseek-v4.1-flash"):
+        options["reasoning"] = {"enabled": False}
+    return options
+
+
+def _uncertain(text):
+    return bool(re.search(r"�|\w{28,}|\w{3,}[ \t]+(?:iyor|ıyor|uyor|üyor|mişti|mıştı|lardan|lerden|lıkta|likte)\b|(?:\b\w\s+){4}", text))
+
+
+def _divide(text):
+    # Avoid breaking words, image references, table rows or footnote definitions.
+    if "[TABLE]" in text or "[^" in text:
+        return None
+    cuts = [m.start() for m in re.finditer(r"\n(?=\[(?:BODY|H[123]|IMAGE):)", text) if not text[:m.start()].strip().startswith("--- Sayfa") or "\n" in text[:m.start()]]
+    if not cuts:
+        cuts = [m.start() for m in re.finditer(r"(?<=[.!?]) +", text)]
+    if not cuts:
+        cuts = [m.start() for m in re.finditer(r"(?<=\w) +(?=\w)", text)]
+    if not cuts:
+        return None
+    pos = min(cuts, key=lambda i: abs(i - len(text)/2))
+    return text[:pos].strip(), text[pos:].strip()
+
+
+def _combine(chunk, parts, spent=None):
+    billed = parts + ([spent] if spent else [])
+    ok = all(r.success for r in parts)
+    return ProcessingResult(
+        chunk.index, "\n\n".join(r.markdown for r in parts), ok,
+        error="; ".join(r.error for r in parts if r.error) or None,
+        validated=ok and all(r.validated for r in parts),
+        prompt_tokens=sum(r.prompt_tokens for r in billed),
+        completion_tokens=sum(r.completion_tokens for r in billed),
+        cached_tokens=sum(r.cached_tokens for r in billed),
+        cost_usd=None if any(r.cost_usd is None for r in billed) else sum(r.cost_usd for r in billed),
+        complexity="simple" if all(r.complexity == "simple" for r in billed) else "medium",
+        structural_warnings=[w for r in parts for w in r.structural_warnings])
+
+
+async def _run_pages(chunks, call, mode, progress, offline=False):
+    job = jobs.current.get()
+    if job:
+        job.total = len(chunks)
+        job.processing = jobs.time.monotonic()
+        job.stage(1, f"{job.read_total} sayfa okundu. {len(chunks)} içerik sayfası işlenecek.")
+        job.show()
+    limit = min(job.limit if job else 5200, 3300 if mode == "bilingual" else 5200)
+
+    async def part(chunk, split=True):
+        jobs.check()
+        if mode == "convert" and (offline or (split and not _uncertain(chunk.text))):
+            return ProcessingResult(chunk.index, _fallback_clean(chunk.text), True,
+                                    validated=True, complexity="simple")
+        halves = _divide(chunk.text) if split else None
+        if len(chunk.text) > limit and halves:
+            if job:
+                job.splits += 1
+            pieces = [await part(replace(chunk, text=t)) for t in halves]
+            return _combine(chunk, pieces)
+        spent = await call(chunk)
+        if not halves or "Truncated model response" not in (spent.error or ""):
+            return spent
+        if job:
+            job.splits += 1
+            job.note(f"Sayfa {chunk.page_start} çıktı sınırında bölündü.")
+        pieces = [await part(replace(chunk, text=t), split=False) for t in halves]
+        return _combine(chunk, pieces, spent)
+
+    async def page(chunk):
+        jobs.check()
+        if job:
+            key = job.key(chunk.text)
+            data = job.load(key)
+            if data:
+                job.reused += 1
+                job.note(f"Sayfa {chunk.page_start} kayıttan alındı.")
+                return replace(ProcessingResult(**data), chunk_index=chunk.index,
+                               prompt_tokens=0, completion_tokens=0, cached_tokens=0, cost_usd=0)
+        if mode == "convert" and _uncertain(chunk.text) and not offline:
+            blocks = re.split(r"\n(?=\[(?:BODY|H[123]):)", chunk.text)
+            if "[TABLE]" in chunk.text or "[^" in chunk.text:
+                blocks = [chunk.text]
+            pieces = [await part(replace(chunk, text=t)) for t in blocks if t.strip()]
+            result = _combine(chunk, pieces)
+        else:
+            result = await part(chunk)
+        if job:
+            job.note(f"Sayfa {chunk.page_start} · " + ("Tamamlandı" if result.success else "Uyarı, işlem kaydını kontrol edin."))
+            if result.success:
+                job.save(key, result)
+            if result.complexity == "simple":
+                job.local += 1
+            else:
+                job.remote += 1
+        return result
+
+    results = []
+    pending = set()
+    queue = iter(chunks)
+    try:
+        while True:
+            jobs.check()
+            while len(pending) < MAX_CONCURRENCY:
+                chunk = next(queue, None)
+                if chunk is None:
+                    break
+                pending.add(asyncio.create_task(page(chunk)))
+            if not pending:
+                break
+            done, pending = await asyncio.wait(pending, timeout=.25,
+                                               return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                r = task.result()
+                results.append(r)
+                if progress:
+                    progress(len(results), len(chunks), r.chunk_index, r.success)
+                if job:
+                    job.done += 1
+                    job.show()
+    finally:
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+    return sorted(results, key=lambda r: r.chunk_index)
 
 
 async def _call_openrouter(
@@ -413,7 +535,7 @@ async def _call_openrouter(
 
     # B1: Check complexity — simple chunks skip AI
     complexity = _chunk_complexity(chunk)
-    if complexity == "simple":
+    if complexity == "simple" and not _uncertain(chunk.text):
         fallback_md = _fallback_clean(chunk.text)
         fallback_md = _normalize_markdown(fallback_md)
         struct_warnings = _validate_structure(fallback_md)
@@ -438,33 +560,43 @@ async def _call_openrouter(
     base_payload = {
         "model": model,
         "temperature": TEMPERATURE,
-        "max_tokens": max(8000, len(chunk.text) * 2),
+        **_budget(chunk.text, model, "convert"),
     }
 
     total_prompt_tokens = 0
     total_completion_tokens = 0
     total_cached_tokens = 0
+    cost = 0.0
 
     async def _single_call(messages: list[dict], use_cache: bool = True) -> tuple[str | None, str | None]:
-        nonlocal total_prompt_tokens, total_completion_tokens, total_cached_tokens
+        nonlocal total_prompt_tokens, total_completion_tokens, total_cached_tokens, cost
         payload = {**base_payload, "messages": messages}
         call_headers = {**headers}
 
         # C1: Context caching — cache the system prompt for Gemini
-        if use_cache:
+        if use_cache and model.startswith("google/"):
             payload["provider"] = {"allow_fallbacks": False}
             # OpenRouter passes cache control to Gemini via message-level cache_control
-            if messages and messages[0]["role"] == "system":
+            if model.startswith("google/") and messages and messages[0]["role"] == "system":
                 messages[0]["cache_control"] = {"type": "ephemeral"}
 
+        jobs.check()
+        job = jobs.current.get()
+        if job:
+            job.request(chunk.page_start)
+            job.active += 1
+            job.show()
         try:
             async with session.post(
                 OPENROUTER_URL, headers=call_headers, json=payload,
                 timeout=aiohttp.ClientTimeout(total=180)
             ) as resp:
+                if job:
+                    job.response(chunk.page_start, resp.status)
                 body = await resp.json()
                 if resp.status == 200:
-                    content = body["choices"][0]["message"]["content"]
+                    choice = body["choices"][0]
+                    content = choice["message"]["content"] or ""
                     for fence in ["```markdown\n", "```\n", "```"]:
                         if content.startswith(fence):
                             content = content[len(fence):]
@@ -472,19 +604,29 @@ async def _call_openrouter(
                         content = content[:-3]
 
                     # C2: Parse token usage
-                    usage = body.get("usage", {})
-                    total_prompt_tokens += usage.get("prompt_tokens", 0)
-                    total_completion_tokens += usage.get("completion_tokens", 0)
-                    total_cached_tokens += usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
-
+                    prompt, completion, cached, charge = _usage(body, model)
+                    total_prompt_tokens += prompt
+                    total_completion_tokens += completion
+                    total_cached_tokens += cached
+                    cost = cost + charge if cost is not None and charge is not None else None
+                    if job:
+                        job.cost += charge or 0
+                        job.known &= charge is not None
+                    if choice.get("finish_reason") == "length":
+                        return None, "Truncated model response"
                     return content.strip(), None
                 elif resp.status == 429:
                     return None, "rate_limited"
                 else:
                     err = body.get("error", {}).get("message", f"HTTP {resp.status}")
                     return None, err
-        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError) as e:
+        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, IndexError) as e:
             return None, str(e)
+        finally:
+            if job:
+                job.pages.pop(chunk.page_start, None)
+                job.active -= 1
+                job.show()
 
     # B3: Cross-chunk context — prefix previous chunk's last heading + paragraph
     context_prefix = ""
@@ -506,10 +648,9 @@ async def _call_openrouter(
                 await asyncio.sleep((2 ** attempt) * 2)
                 continue
             if error:
-                if attempt < MAX_RETRIES - 1:
+                if error != "Truncated model response" and attempt < MAX_RETRIES - 1:
                     await asyncio.sleep(2 ** attempt)
                     continue
-                cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
                 return ProcessingResult(
                     chunk_index=chunk.index,
                     markdown=_fallback_clean(chunk.text),
@@ -523,16 +664,15 @@ async def _call_openrouter(
                 )
 
             # B2: Post-AI normalization
-            content = _normalize_markdown(content)
+            content = repair_boundaries(_normalize_markdown(content))
 
             # Validate
-            is_valid, is_acceptable, word_ratio, missing = _validate_output(chunk.text, content)
+            is_valid, _, word_ratio, missing = _validate_output(chunk.text, content)
 
             # D2: Structural validation
             struct_warnings = _validate_structure(content)
 
             if is_valid:
-                cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
                 if struct_warnings:
                     logger.warning("Chunk %d structure: %s", chunk.index, "; ".join(struct_warnings))
                 return ProcessingResult(
@@ -546,20 +686,7 @@ async def _call_openrouter(
                     structural_warnings=struct_warnings,
                 )
 
-            # "Good enough" — accept without expensive retry
-            if is_acceptable:
-                cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
-                return ProcessingResult(
-                    chunk_index=chunk.index, markdown=content,
-                    success=True, word_ratio=word_ratio, validated=True,
-                    prompt_tokens=total_prompt_tokens,
-                    completion_tokens=total_completion_tokens,
-                    cached_tokens=total_cached_tokens,
-                    cost_usd=cost,
-                    complexity=complexity,
-                    structural_warnings=struct_warnings,
-                )
-
+            error2 = None
             # Content loss — retry with warning
             if attempt < MAX_RETRIES - 1:
                 missing_info = ""
@@ -567,7 +694,7 @@ async def _call_openrouter(
                     missing_info = "\nMissing sentences:\n" + "\n".join(f"- {m}" for m in missing[:3])
                 retry_msg = (
                     f"WARNING: Content loss detected in your previous output "
-                    f"(word ratio: {word_ratio:.0%}).{missing_info}\n\n"
+                    f"(character ratio: {word_ratio:.0%}).{missing_info}\n\n"
                     f"You MUST output ALL text verbatim. "
                     f"Reformat the following text AGAIN:\n\n{chunk.text}"
                 )
@@ -579,14 +706,13 @@ async def _call_openrouter(
                 ]
                 content2, error2 = await _single_call(messages2)
                 if content2:
-                    content2 = _normalize_markdown(content2)
+                    content2 = repair_boundaries(_normalize_markdown(content2))
                     is_valid2, _, word_ratio2, _ = _validate_output(chunk.text, content2)
-                    if word_ratio2 > word_ratio:
+                    if is_valid2:
                         content, word_ratio, is_valid = content2, word_ratio2, is_valid2
                         struct_warnings = _validate_structure(content)
 
                 if is_valid:
-                    cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
                     return ProcessingResult(
                         chunk_index=chunk.index, markdown=content,
                         success=True, word_ratio=word_ratio, validated=True,
@@ -598,32 +724,17 @@ async def _call_openrouter(
                         structural_warnings=struct_warnings,
                     )
 
-            cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
-            if word_ratio >= 0.70:
-                return ProcessingResult(
-                    chunk_index=chunk.index, markdown=content,
-                    success=True, error=f"Validation warning: word ratio {word_ratio:.0%}",
-                    word_ratio=word_ratio, validated=False,
-                    prompt_tokens=total_prompt_tokens,
-                    completion_tokens=total_completion_tokens,
-                    cached_tokens=total_cached_tokens,
-                    cost_usd=cost,
-                    complexity=complexity,
-                    structural_warnings=struct_warnings,
-                )
-            else:
-                return ProcessingResult(
-                    chunk_index=chunk.index, markdown=_fallback_clean(chunk.text),
-                    success=False, error=f"Content loss ({word_ratio:.0%}), raw fallback used",
-                    word_ratio=word_ratio, validated=False,
-                    prompt_tokens=total_prompt_tokens,
-                    completion_tokens=total_completion_tokens,
-                    cached_tokens=total_cached_tokens,
-                    cost_usd=cost,
-                    complexity=complexity,
-                )
+            return ProcessingResult(
+                chunk_index=chunk.index, markdown=_fallback_clean(chunk.text),
+                success=False, error="Truncated model response" if error2 == "Truncated model response" else f"Content loss ({word_ratio:.0%}), raw fallback used",
+                word_ratio=word_ratio, validated=False,
+                prompt_tokens=total_prompt_tokens,
+                completion_tokens=total_completion_tokens,
+                cached_tokens=total_cached_tokens,
+                cost_usd=cost,
+                complexity=complexity,
+            )
 
-    cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
     return ProcessingResult(
         chunk_index=chunk.index, markdown=_fallback_clean(chunk.text),
         success=False, error="Max retries exceeded",
@@ -645,11 +756,11 @@ def _extract_chunk_tail(markdown: str) -> str:
     last_heading = ""
     last_para_lines = []
 
-    for line in lines:
+    for index, line in enumerate(lines):
         if re.match(r'^#{1,6}\s', line):
             last_heading = line
         elif line.strip():
-            if not last_para_lines or lines[lines.index(line) - 1].strip():
+            if not last_para_lines or lines[index - 1].strip():
                 last_para_lines.append(line.strip())
             else:
                 last_para_lines = [line.strip()]
@@ -674,16 +785,7 @@ async def process_chunks(
     api_key = api_key or DEFAULT_API_KEY
     model = model or DEFAULT_MODEL
 
-    if not api_key or api_key.startswith("sk-or-YOUR"):
-        results = []
-        for chunk in chunks:
-            results.append(ProcessingResult(
-                chunk_index=chunk.index, markdown=_fallback_clean(chunk.text),
-                success=False, error="No API key — fallback cleanup used",
-            ))
-            if on_progress:
-                on_progress(len(results), len(chunks), chunk.index, False)
-        return results
+    offline = not api_key or api_key.startswith("sk-or-YOUR")
 
     system_prompt = _build_system_prompt(language)
     semaphore = asyncio.Semaphore(MAX_CONCURRENCY)
@@ -694,61 +796,26 @@ async def process_chunks(
         hsizes = ', '.join(f'{s}pt' for s in font_stats.heading_sizes) if font_stats.heading_sizes else 'unknown'
         font_prefix = f"Font info: body={font_stats.body_size}pt, headings={hsizes}. Larger than body=heading.\n"
 
-    # B3: Cross-chunk context — extract from raw input text (no waiting needed)
-    # Pre-compute context from each chunk's raw text so all chunks launch concurrently
+    # Only send uncertain fragments, without neighboring clean text.
     chunks_sorted = sorted(chunks, key=lambda c: c.index)
-    prev_contexts: dict[int, str] = {}
-    for i, chunk in enumerate(chunks_sorted):
-        if i > 0:
-            prev_chunk = chunks_sorted[i - 1]
-            # Extract last heading + last lines from raw text as lightweight context
-            prev_lines = prev_chunk.text.strip().split('\n')
-            last_heading = ""
-            last_body = ""
-            for ln in prev_lines:
-                hm = re.match(r'\[H[123]:\s*(.*?)\]', ln.strip())
-                if hm:
-                    last_heading = hm.group(0)
-                bm = re.match(r'\[BODY:\s*(.*?)\]', ln.strip())
-                if bm:
-                    last_body = bm.group(1)
-            ctx_parts = [p for p in [last_heading, last_body] if p]
-            if ctx_parts:
-                prev_contexts[chunk.index] = '\n'.join(ctx_parts)
-
-    results: list[ProcessingResult] = []
-
     async with aiohttp.ClientSession() as session:
-        tasks = [
-            asyncio.create_task(
-                _call_openrouter(session, chunk, semaphore, system_prompt,
-                                 prev_contexts.get(chunk.index, ""),
-                                 api_key=api_key, model=model,
-                                 font_prefix=font_prefix)
-            )
-            for chunk in chunks_sorted
-        ]
-        for coro in asyncio.as_completed(tasks):
-            result = await coro
-            results.append(result)
-            if on_progress:
-                on_progress(len(results), len(chunks), result.chunk_index, result.success)
+        async def call(chunk):
+            return await _call_openrouter(session, chunk, semaphore, system_prompt,
+                                          api_key=api_key, model=model, font_prefix=font_prefix)
+        results = await _run_pages(chunks_sorted, call, "convert", on_progress, offline)
 
-    results.sort(key=lambda r: r.chunk_index)
 
     # Log total cost
     total_prompt = sum(r.prompt_tokens for r in results)
     total_completion = sum(r.completion_tokens for r in results)
     total_cached = sum(r.cached_tokens for r in results)
-    total_cost = sum(r.cost_usd for r in results)
     simple_count = sum(1 for r in results if r.complexity == "simple")
     logger.info(
         "AI processing complete: %d chunks (%d simple/skipped), "
-        "tokens: %d prompt + %d completion (%d cached), "
-        "cost: $%.4f",
+        "tokens: %d prompt + %d completion (%d cached)%s",
         len(results), simple_count,
         total_prompt, total_completion, total_cached,
-        total_cost,
+        cost_summary(results),
     )
 
     return results
@@ -781,7 +848,7 @@ You are a professional book translator and formatter. Translate annotated PDF te
 3. Remove all semantic tags, `--- Page N ---`, `--- Footnotes ---` lines from output.
 4. Preserve **bold**, *italic* formatting. Keep `[IMAGE:...]` unchanged. Translate footnote text but keep `[^N]` refs/defs.
 5. Remove `[TABLE]`/`[/TABLE]` tags but translate table content.
-6. Merge broken lines into proper paragraphs. Single blank line between paragraphs.
+6. Keep each BODY paragraph separate. Single blank line between paragraphs.
 7. Fix word boundaries before translating: false spaces and merged words.
 8. Scene breaks→`---`. Epigraphs/letters→blockquote. Lists→Markdown lists.
 9. Proper nouns remain in original form unless they have a well-known {target_lang} equivalent.
@@ -830,7 +897,7 @@ Translated second paragraph.
 3. Remove all semantic tags, `--- Page N ---`, `--- Footnotes ---` lines.
 4. Preserve **bold**, *italic*. Keep `[IMAGE:...]` unchanged (no blockquote). Translate footnote text, keep `[^N]` refs.
 5. Remove `[TABLE]`/`[/TABLE]` tags, translate table content (no blockquote for tables).
-6. Merge broken lines. Fix false spaces and merged words in original text.
+6. Keep one pair per BODY paragraph. Fix false spaces and merged words in original text.
 7. Scene breaks→`---`. Lists→Markdown lists (original + translation).
 8. Proper nouns: keep original form.
 9. Translate idioms naturally, NOT word-for-word.
@@ -846,6 +913,39 @@ Output only bilingual Markdown.\
 """
 
 
+def _translation_complete(source: str, output: str, bilingual: bool):
+    """Structural checks only. Headings, figures and tables are never doubled."""
+    clean = _fallback_clean(source)
+
+    def paragraphs(md):
+        return [part.strip() for part in re.split(r"\n\s*\n", md)
+                if part.strip() and not part.strip().startswith(("#", "[IMAGE:", "|", "[^", "---"))]
+
+    original = paragraphs(clean)
+    translated = paragraphs(output)
+    quotes = [part for part in translated if part.startswith(">")]
+    expected = len(original) * (2 if bilingual else 1)
+    ratio = len(translated) / expected if expected else 1.0
+    if not output.strip() or _images(source) != _images(output):
+        return False, ratio
+    if len(re.findall(r"^#+\s", output, re.M)) < len(re.findall(r"^#+\s", clean, re.M)):
+        return False, ratio
+    if bilingual:
+        if len(quotes) != len(original) or len(translated) != expected:
+            return False, ratio
+        for src, quote, target in zip(original, translated[::2], translated[1::2]):
+            if not quote.startswith(">") or target.startswith(">"):
+                return False, ratio
+            if not _validate_output(src, quote)[0]:
+                return False, ratio
+    if (len(re.findall(r"^\|", output, re.M)) < len(re.findall(r"^\|", clean, re.M))
+            or not set(re.findall(r"\[\^\d+\]", clean)) <= set(re.findall(r"\[\^\d+\]", output))):
+        return False, ratio
+    if len(translated) != expected or len(output) < len(clean) * .2:
+        return False, ratio
+    return True, ratio
+
+
 async def _call_openrouter_translate(
     session: aiohttp.ClientSession,
     chunk: Chunk,
@@ -856,7 +956,10 @@ async def _call_openrouter_translate(
     model: str = "",
     **kwargs,
 ) -> ProcessingResult:
-    """Call OpenRouter for translation. All chunks go through AI."""
+    """Translate text, keeping illustration-only chunks local."""
+    local = _fallback_clean(chunk.text)
+    if _images(local) and not re.sub(r"\[IMAGE:[^\]]+\]", "", local).strip():
+        return ProcessingResult(chunk.index, local, True, validated=True)
 
     font_prefix = kwargs.get("font_prefix", "")
     glossary = kwargs.get("glossary", "")
@@ -871,58 +974,78 @@ async def _call_openrouter_translate(
     base_payload = {
         "model": model,
         "temperature": 0.3,
-        "max_tokens": max(10000, len(chunk.text) * 3),
+        **_budget(chunk.text, model, "bilingual" if kwargs.get("bilingual") else "translate"),
     }
 
     total_prompt_tokens = 0
     total_completion_tokens = 0
     total_cached_tokens = 0
+    cost = 0.0
 
     async def _single_call(messages: list[dict]) -> tuple[str | None, str | None]:
-        nonlocal total_prompt_tokens, total_completion_tokens, total_cached_tokens
+        nonlocal total_prompt_tokens, total_completion_tokens, total_cached_tokens, cost
         payload = {**base_payload, "messages": messages}
 
-        if messages and messages[0]["role"] == "system":
+        if model.startswith("google/") and messages and messages[0]["role"] == "system":
             messages[0]["cache_control"] = {"type": "ephemeral"}
 
+        jobs.check()
+        job = jobs.current.get()
+        if job:
+            job.request(chunk.page_start)
+            job.active += 1
+            job.show()
         try:
             async with session.post(
                 OPENROUTER_URL, headers=headers, json=payload,
                 timeout=aiohttp.ClientTimeout(total=300)
             ) as resp:
+                if job:
+                    job.response(chunk.page_start, resp.status)
                 body = await resp.json()
                 if resp.status == 200:
-                    content = body["choices"][0]["message"]["content"]
-                    for fence in ["```markdown\\n", "```\\n", "```"]:
+                    choice = body["choices"][0]
+                    content = choice["message"]["content"] or ""
+                    for fence in ["```markdown\n", "```\n", "```"]:
                         if content.startswith(fence):
                             content = content[len(fence):]
                     if content.endswith("```"):
                         content = content[:-3]
 
-                    usage = body.get("usage", {})
-                    total_prompt_tokens += usage.get("prompt_tokens", 0)
-                    total_completion_tokens += usage.get("completion_tokens", 0)
-                    total_cached_tokens += usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
-
+                    prompt, completion, cached, charge = _usage(body, model)
+                    total_prompt_tokens += prompt
+                    total_completion_tokens += completion
+                    total_cached_tokens += cached
+                    cost = cost + charge if cost is not None and charge is not None else None
+                    if job:
+                        job.cost += charge or 0
+                        job.known &= charge is not None
+                    if choice.get("finish_reason") == "length":
+                        return None, "Truncated model response"
                     return content.strip(), None
                 elif resp.status == 429:
                     return None, "rate_limited"
                 else:
                     err = body.get("error", {}).get("message", f"HTTP {resp.status}")
                     return None, err
-        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError) as e:
+        except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, IndexError) as e:
             return None, str(e)
+        finally:
+            if job:
+                job.pages.pop(chunk.page_start, None)
+                job.active -= 1
+                job.show()
 
     # Build user message with optional context and glossary
     context_prefix = ""
     if prev_context:
-        context_prefix = f"[CONTEXT — already translated]\\n{prev_context}\\n[END CONTEXT]\\n\\n"
+        context_prefix = f"[SOURCE CONTEXT — do not output]\n{prev_context}\n[END CONTEXT]\n\n"
 
     glossary_prefix = ""
     if glossary:
-        glossary_prefix = f"[GLOSSARY — use these translations consistently]\\n{glossary}\\n[END GLOSSARY]\\n\\n"
+        glossary_prefix = f"[GLOSSARY — use these translations consistently]\n{glossary}\n[END GLOSSARY]\n\n"
 
-    user_msg = f"{font_prefix}{glossary_prefix}{context_prefix}Translate and format (pages {chunk.page_start}-{chunk.page_end}):\\n\\n{chunk.text}"
+    user_msg = f"{font_prefix}{glossary_prefix}{context_prefix}Translate and format (pages {chunk.page_start}-{chunk.page_end}):\n\n{chunk.text}"
 
     async with semaphore:
         for attempt in range(MAX_RETRIES):
@@ -937,10 +1060,9 @@ async def _call_openrouter_translate(
                 await asyncio.sleep((2 ** attempt) * 2)
                 continue
             if error:
-                if attempt < MAX_RETRIES - 1:
+                if error != "Truncated model response" and attempt < MAX_RETRIES - 1:
                     await asyncio.sleep(2 ** attempt)
                     continue
-                cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
                 return ProcessingResult(
                     chunk_index=chunk.index,
                     markdown=_fallback_clean(chunk.text),
@@ -952,23 +1074,13 @@ async def _call_openrouter_translate(
                     cost_usd=cost,
                 )
 
-            content = _normalize_markdown(content)
+            content = repair_boundaries(_normalize_markdown(content))
             struct_warnings = _validate_structure(content)
 
-            # Translation validation: paragraph count + minimum length
-            is_bilingual = kwargs.get("bilingual", False)
-            input_paras = [p.strip() for p in re.split(r'\\n\\s*\\n', chunk.text)
-                           if p.strip() and not re.match(r'---\\s*(?:Page|Sayfa)', p.strip())]
-            output_paras = [p.strip() for p in re.split(r'\\n\\s*\\n', content) if p.strip()]
-            para_ratio = len(output_paras) / max(len(input_paras), 1)
-
-            cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
-
-            # Bilingual mode produces ~2x paragraphs (original blockquote + translation)
-            min_ratio, max_ratio = (1.2, 3.5) if is_bilingual else (0.5, 1.8)
-
-            # Accept if paragraph count is reasonable and content is substantial
-            if min_ratio <= para_ratio <= max_ratio and len(content) > len(chunk.text) * 0.2:
+            valid, para_ratio = _translation_complete(
+                chunk.text, content, kwargs.get("bilingual", False)
+            )
+            if valid:
                 return ProcessingResult(
                     chunk_index=chunk.index,
                     markdown=content,
@@ -982,27 +1094,8 @@ async def _call_openrouter_translate(
                     structural_warnings=struct_warnings,
                 )
 
-            # Possibly truncated — retry
-            if attempt < MAX_RETRIES - 1:
-                continue
+            # Invalid structure: retry, then return an explicit failure.
 
-            # Last attempt — accept if there's meaningful content
-            if len(content) > 100:
-                return ProcessingResult(
-                    chunk_index=chunk.index,
-                    markdown=content,
-                    success=True,
-                    error=f"Translation warning: para ratio {para_ratio:.0%}",
-                    word_ratio=para_ratio,
-                    validated=False,
-                    prompt_tokens=total_prompt_tokens,
-                    completion_tokens=total_completion_tokens,
-                    cached_tokens=total_cached_tokens,
-                    cost_usd=cost,
-                    structural_warnings=struct_warnings,
-                )
-
-    cost = _calculate_cost(total_prompt_tokens, total_completion_tokens, total_cached_tokens)
     return ProcessingResult(
         chunk_index=chunk.index,
         markdown=_fallback_clean(chunk.text),
@@ -1051,7 +1144,7 @@ async def translate_chunks(
     font_prefix = ""
     if font_stats:
         hsizes = ', '.join(f'{s}pt' for s in font_stats.heading_sizes) if font_stats.heading_sizes else 'unknown'
-        font_prefix = f"Font info: body={font_stats.body_size}pt, headings={hsizes}.\\n"
+        font_prefix = f"Font info: body={font_stats.body_size}pt, headings={hsizes}.\n"
 
     # Pre-compute cross-chunk context from raw text
     chunks_sorted = sorted(chunks, key=lambda c: c.index)
@@ -1059,49 +1152,24 @@ async def translate_chunks(
     for i, chunk in enumerate(chunks_sorted):
         if i > 0:
             prev_chunk = chunks_sorted[i - 1]
-            prev_lines = prev_chunk.text.strip().split('\\n')
-            last_heading = ""
-            last_body = ""
-            for ln in prev_lines:
-                hm = re.match(r'\\[H[123]:\\s*(.*?)\\]', ln.strip())
-                if hm:
-                    last_heading = hm.group(0)
-                bm = re.match(r'\\[BODY:\\s*(.*?)\\]', ln.strip())
-                if bm:
-                    last_body = bm.group(1)[:100]
-            ctx_parts = [p for p in [last_heading, last_body] if p]
-            if ctx_parts:
-                prev_contexts[chunk.index] = '\\n'.join(ctx_parts)
+            prev_contexts[chunk.index] = _extract_chunk_tail(_fallback_clean(prev_chunk.text))
 
     results: list[ProcessingResult] = []
 
     async with aiohttp.ClientSession() as session:
-        tasks = [
-            asyncio.create_task(
-                _call_openrouter_translate(
-                    session, chunk, semaphore, system_prompt,
-                    prev_contexts.get(chunk.index, ""),
-                    api_key=api_key, model=model,
-                    font_prefix=font_prefix,
-                    bilingual=bilingual)
-            )
-            for chunk in chunks_sorted
-        ]
-        for coro in asyncio.as_completed(tasks):
-            result = await coro
-            results.append(result)
-            if on_progress:
-                on_progress(len(results), len(chunks), result.chunk_index, result.success)
+        async def call(chunk):
+            return await _call_openrouter_translate(
+                session, chunk, semaphore, system_prompt, prev_contexts.get(chunk.index, ""),
+                api_key=api_key, model=model, font_prefix=font_prefix, bilingual=bilingual)
+        results = await _run_pages(chunks_sorted, call, "bilingual" if bilingual else "translate", on_progress)
 
-    results.sort(key=lambda r: r.chunk_index)
 
     total_prompt = sum(r.prompt_tokens for r in results)
     total_completion = sum(r.completion_tokens for r in results)
     total_cached = sum(r.cached_tokens for r in results)
-    total_cost = sum(r.cost_usd for r in results)
     logger.info(
-        "Translation complete: %d chunks, tokens: %d prompt + %d completion (%d cached), cost: $%.4f",
-        len(results), total_prompt, total_completion, total_cached, total_cost,
+        "Translation complete: %d chunks, tokens: %d prompt + %d completion (%d cached)%s",
+        len(results), total_prompt, total_completion, total_cached, cost_summary(results),
     )
 
     return results

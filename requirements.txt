@@ -1,6 +1,6 @@
 PyMuPDF>=1.23.0
 ebooklib>=0.18
-gradio>=4.0
+gradio>=6.34,<7
 aiohttp>=3.9
 python-dotenv>=1.0
 markdown>=3.5

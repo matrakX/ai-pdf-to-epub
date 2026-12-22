@@ -1,0 +1,87 @@
+<!doctype html><html lang="tr"><meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<style>
+*{box-sizing:border-box}body{--ink:#282823;--paper:#fffefa;--bar:#eeefea;margin:0;height:100dvh;display:flex;flex-direction:column;background:var(--bar);color:var(--ink);font:14px system-ui}
+body[data-theme="Sepya"]{--ink:#49351d;--paper:#f7ecd4;--bar:#e8dbc0}
+body[data-theme="Gece"]{--ink:#edeae5;--paper:#232528;--bar:#17191b;color-scheme:dark}
+header,footer,aside#prefs{display:flex;gap:6px;align-items:center;padding:9px;flex-wrap:wrap;justify-content:space-between}button,select{font:inherit;color:inherit;background:var(--paper);padding:7px 10px;border:1px solid #8885;border-radius:7px;cursor:pointer;max-width:100%}button:disabled{opacity:.4}#toc{flex:1;min-width:80px;width:0}#prefs[hidden]{display:none}
+main{background:var(--paper);width:min(100%,880px);margin:auto;flex:1;min-height:0;padding:clamp(14px,4vw,46px);box-shadow:0 2px 9px #0001}
+#window{overflow:hidden;height:100%}#text{height:100%;column-fill:auto;column-gap:32px;font:20px/1.65 Georgia,serif;overflow-wrap:anywhere}
+p{margin:0 0 .65em}p+p{text-indent:1.35em}h1,h2,h3{line-height:1.2;break-after:avoid}img{display:block;margin:auto;max-width:100%;max-height:var(--max);object-fit:contain;break-inside:avoid}table{width:100%;font-size:.8em;table-layout:fixed}pre{white-space:pre-wrap}blockquote{margin:1em;padding-left:1em;border-left:2px solid #8886}#seek{width:100%;accent-color:#57857a}#pos{font-size:13px}
+#text>article+article{break-before:column}#text>article{min-height:1px}#pos{font-variant-numeric:tabular-nums}
+</style>
+<header><select id="toc" aria-label="İçindekiler"></select><button id="aa">Aa</button><button id="full">⛶ Tam ekran</button></header>
+<aside id="prefs" hidden><select id="font" aria-label="Yazı tipi"><option>Georgia</option><option>Arial</option><option>Palatino Linotype</option></select><button id="down">A−</button><button id="up">A+</button><select id="lines" aria-label="Satır aralığı"><option value="1.65">Orta</option><option value="1.35">Sık</option><option value="2">Geniş</option></select><select id="theme" aria-label="Tema"><option>Kağıt</option><option>Sepya</option><option>Gece</option></select></aside>
+<main><div id="window"><div id="text"></div></div></main>
+<footer><input id="seek" type="range" min="1" aria-label="Sayfaya git"><button id="prev">‹ Önceki</button><span id="pos" aria-live="polite"></span><button id="next">Sonraki ›</button></footer>
+<script>
+const book=BOOK_DATA, $=id=>document.getElementById(id), win=$('window'), text=$('text'), toc=$('toc')
+let english=false
+let chapter=Math.max(0,book.findIndex(s=>s[2])),page=0,count=1,size=20,ratio=0
+const sections=book.map(([title,html],i)=>{
+ toc.add(new Option((i+1)+' · '+title,i))
+ const el=document.createElement('article')
+ el.innerHTML=html
+ text.appendChild(el)
+ return el
+})
+let starts=[],stride=1
+function go(n){
+ if(!starts.length)return
+ page=Math.max(0,Math.min(count-1,n))
+ chapter=starts.findLastIndex(start=>start<=page)
+ toc.value=chapter
+ const length=(starts[chapter+1]??count)-starts[chapter]
+ ratio=(page-starts[chapter])/Math.max(1,length)
+ win.scrollLeft=page*stride
+ $('seek').max=count;$('seek').value=page+1
+ $('pos').textContent=(english?'Book · ':'Kitap · ')+(page+1)+' / '+count+' · %'+Math.floor(100*(page+1)/count)
+ $('prev').disabled=page===0
+ $('next').disabled=page===count-1
+}
+function layout(){
+ if(!win.clientWidth||!win.clientHeight)return
+ stride=win.getBoundingClientRect().width+32
+ text.style.columnCount='1'
+ text.style.columnWidth='auto'
+ text.style.setProperty('--max',win.clientHeight+'px')
+ count=Math.max(1,Math.round((text.scrollWidth+32)/stride))
+ const left=text.getBoundingClientRect().left
+ starts=sections.map(el=>Math.round((el.getBoundingClientRect().left-left)/stride))
+ starts[0]=0
+ const length=(starts[chapter+1]??count)-starts[chapter]
+ go(starts[chapter]+Math.min(length-1,Math.round(ratio*length)))
+}
+function step(delta){go(page+delta)}
+toc.onchange=()=>go(starts[+toc.value])
+$('next').onclick=()=>step(1);$('prev').onclick=()=>step(-1)
+$('seek').oninput=e=>go(+e.target.value-1)
+$('aa').onclick=()=>$('prefs').hidden=!$('prefs').hidden
+$('theme').onchange=e=>document.body.dataset.theme=['Kağıt','Sepya','Gece'][e.target.selectedIndex]
+$('font').onchange=e=>{text.style.fontFamily=e.target.value;layout()}
+$('lines').onchange=e=>{text.style.lineHeight=e.target.value;layout()}
+function zoom(d){size=Math.max(14,Math.min(36,size+d));text.style.fontSize=size+'px';layout()}
+$('up').onclick=()=>zoom(2);$('down').onclick=()=>zoom(-2)
+$('full').onclick=()=>document.fullscreenElement?document.exitFullscreen():document.documentElement.requestFullscreen()
+function fullscreenLabel(){
+ $('full').textContent=document.fullscreenElement?(english?'Exit':'Daralt'):(english?'⛶ Full screen':'⛶ Tam ekran')
+}
+document.onfullscreenchange=fullscreenLabel
+window.addEventListener('message',event=>{
+ if(event.source!==parent||!['TR','EN'].includes(event.data?.epubUI))return
+ english=event.data.epubUI==='EN'
+ document.documentElement.lang=english?'en':'tr'
+ $('next').textContent=english?'Next ›':'Sonraki ›'
+ $('prev').textContent=english?'‹ Previous':'‹ Önceki'
+ const labels={toc:['İçindekiler','Contents'],seek:['Sayfaya git','Go to page'],font:['Yazı tipi','Font'],lines:['Satır aralığı','Line spacing'],theme:['Tema','Theme']}
+ for(const [id,names] of Object.entries(labels))$(id).setAttribute('aria-label',names[Number(english)])
+ const options={theme:english?['Paper','Sepia','Night']:['Kağıt','Sepya','Gece'],lines:english?['Normal','Compact','Wide']:['Orta','Sık','Geniş']}
+ for(const [id,names] of Object.entries(options)) names.forEach((name,i)=>$(id).options[i].textContent=name)
+ fullscreenLabel()
+ layout()
+})
+parent.postMessage('epub-reader-ready','*')
+document.onkeydown=e=>{if(!['SELECT','INPUT'].includes(e.target.tagName)&&['ArrowRight','ArrowLeft'].includes(e.key)){e.preventDefault();step(e.key==='ArrowRight'?1:-1)}}
+new ResizeObserver(layout).observe(win)
+layout()
+</script></html>

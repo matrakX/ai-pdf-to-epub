@@ -1,214 +1,67 @@
-<p align="center">
-  <h1 align="center">📖 PDF to EPUB Converter</h1>
-  <p align="center">
-    <strong>AI-powered PDF to EPUB conversion with professional formatting</strong>
-  </p>
-  <p align="center">
-    <a href="#features">Features</a> •
-    <a href="#quick-start">Quick Start</a> •
-    <a href="#usage">Usage</a> •
-    <a href="#how-it-works">How It Works</a> •
-    <a href="#configuration">Configuration</a> •
-    <a href="#supported-languages">Languages</a>
-  </p>
-</p>
+# PDF to EPUB Converter
 
----
+[English](README.md) · [Türkçe](README.tr.md) · [Changelog](CHANGELOG.md)
 
-Convert PDF books into beautifully formatted EPUB e-books using AI. Works with **any language**, supports custom AI models via [OpenRouter](https://openrouter.ai), and produces Kindle-ready EPUB3 files with semantic markup, popup footnotes, and professional typography.
+[![Tests](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/tests.yml/badge.svg)](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/tests.yml) [![Desktop](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/desktop.yml/badge.svg)](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/desktop.yml)
 
-## Features
+Turn text-based PDFs into reflowable EPUB 3 books on your computer. Try five pages, check the text in the built-in reader, then convert the whole book. Basic conversion needs no account or API key.
 
-- **AI-Powered Formatting** — Uses LLMs to intelligently format extracted text with proper headings, paragraphs, and structure
-- **Word Boundary Repair** — AI fixes PDF extraction artifacts: broken words (`"imp ortant"` → `"important"`) and merged words (`"theworld"` → `"the world"`)
-- **Any Language** — Auto-detects document language; supports 13+ languages including English, Turkish, German, French, Spanish, Chinese, Japanese, Korean, Arabic, and more
-- **Choose Your Model** — Works with any OpenRouter model: Gemini, Claude, GPT-4o, DeepSeek, Llama, and more
-- **Smart Extraction** — Font analysis, heading detection, table preservation, footnote detection, image extraction, cover detection
-- **EPUB3 Standard** — Semantic markup (`epub:type`), Kindle popup footnotes, professional CSS, TOC generation
-- **Batch Processing** — Convert multiple PDFs at once, get a ZIP of EPUBs
-- **Quality Assurance** — Content validation (word ratio + sentence checks), structural validation, diff reports
-- **Cost Tracking** — Real-time token usage and cost estimation per conversion
-- **Web UI** — Clean Gradio interface with live progress, preview, and validation tabs
+**[Downloads](https://github.com/matrakX/ai-pdf-to-epub/releases) · [Report a problem](https://github.com/matrakX/ai-pdf-to-epub/issues/new)**
 
-## Quick Start
+![English workspace with the Harbour Light sample in the EPUB reader](docs/en.png)
 
-### 1. Clone & Install
+## Desktop
 
-```bash
-git clone https://github.com/matrak/pdf-to-epub.git
-cd pdf-to-epub
-pip install -r requirements.txt
+Choose the package for your computer from Releases, or use the artifacts from a successful [Desktop build](https://github.com/matrakX/ai-pdf-to-epub/actions/workflows/desktop.yml) while signed into GitHub. Extract the ZIP first if you downloaded an artifact.
+
+- **Windows x64** — Run Setup.exe and open PDF to EPUB from Start.
+- **Mac** — Check About This Mac. Choose arm64 for Apple silicon or x86_64 for Intel. Open the DMG and drag PDF to EPUB into Applications.
+
+Builds are unsigned. Windows or macOS may block them. Use the source instructions below if you cannot run the installer. Keep the launcher open while converting. Download your files before choosing Quit.
+
+## First book
+
+1. Select **EN** or **TR**. Your browser remembers this preference. Choose the document language separately.
+2. Drop a PDF with selectable text. Choose **Convert** and pick a page near the middle for **Test 5 pages**.
+3. Check paragraph breaks, split words and missing lines in the reader and comparison tab. The reader counts screens across chapters. Font size and window width change that count.
+4. Keep the same file and settings and choose **Approve and process entire book**. Watch progress, then download the EPUB or batch ZIP. You can also open an existing EPUB in the reader.
+
+For Kindle, transfer the EPUB using Send to Kindle. Scans require OCR first. Check complex columns and tables manually. DRM-protected documents are unsupported.
+
+## Run from source
+
+Use Python 3.11. Substitute `python3` for `python` on systems that use that name.
+
+```sh
+git clone https://github.com/matrakX/ai-pdf-to-epub.git
+cd ai-pdf-to-epub
+python -m venv .venv
 ```
 
-### 2. Get an API Key
+**Windows PowerShell**
 
-Get a free API key from [OpenRouter](https://openrouter.ai/keys) (comes with free credits).
-
-You can either:
-- Enter the key directly in the web UI, or
-- Create a `.env` file:
-
-```bash
-cp .env.example .env
-# Edit .env and add your key
+```powershell
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe app.py
 ```
 
-### 3. Run
+**macOS / Linux**
 
-```bash
-python app.py
+```sh
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python app.py
 ```
 
-Open the URL shown in terminal (default: `http://localhost:7862`).
+Open [localhost](http://127.0.0.1:7862) if the browser does not open. The source launcher accepts `GRADIO_SERVER_PORT` and `GRADIO_SERVER_NAME`. Keep the default loopback address for personal use.
 
-## Usage
+## Privacy and optional AI
 
-### Web Interface
+Leave the key blank and unset `OPENROUTER_API_KEY` for local conversion. With a key, conversion can send passages for cleanup. **Translate** and **Bilingual EPUB** send book text to OpenRouter and the selected provider and can incur charges. DeepSeek V4.1 Flash is the default. Check [model pricing](https://openrouter.ai/models) before processing a book. Use Advanced settings or, from source, a private `.env` based on `.env.example`.
 
-1. **Upload** one or more PDF files
-2. **Enter** your OpenRouter API key (or set it in `.env`)
-3. **Select** an AI model (default: Gemini 2.5 Flash Lite — fast & cheap)
-4. **Choose** document language (Auto-detect works for most)
-5. Click **Convert**
+Local temporary files and the unencrypted cache in `~/.epub-converter/cache` can contain book text. Retry with the same settings to reuse work. After closing the app you can remove the cache to discard saved progress.
 
-### Tabs
+## Development
 
-| Tab | Description |
-|-----|-------------|
-| **📦 Output** | Download EPUB file + view processing log with token/cost info |
-| **👁️ Preview** | HTML preview of the converted content |
-| **📊 Diff Report** | Word-level comparison between original and processed text |
-| **✅ Validation** | EPUB structural validation results |
+Run `python -m pytest -q` in the activated environment. See [desktop builds](.github/workflows/desktop.yml) for packaging. Contributions are welcome. Include the OS, steps to reproduce, and a small invented example in bug reports. Keep private books and API keys out of issues.
 
-### Advanced Settings
-
-- **Chunk size** (3-15 pages): Smaller chunks = higher accuracy, more API calls
-- **Diff report**: Toggle original vs. processed text comparison
-
-## How It Works
-
-The conversion pipeline has 5 stages:
-
-```
-PDF → Extract → AI Format → Normalize → Build EPUB → Validate
-```
-
-### 1. Smart Extraction (`extractor.py`)
-- Analyzes font sizes across the entire document to determine body text vs. headings
-- Detects tables, footnotes (superscript refs + page-bottom text), images
-- Identifies headers/footers/page numbers for removal
-- Multi-column detection via X-coordinate clustering
-- Cross-page hyphenation rejoining
-
-### 2. AI Formatting (`processor.py`)
-- **Complexity scoring**: Simple chunks (plain body text) skip AI entirely → direct fallback
-- Sends annotated text to AI with a structured prompt containing rules, few-shot examples, and negative examples
-- **Word boundary repair**: AI uses language knowledge to fix broken/merged words from PDF extraction
-- **Cross-chunk context**: Each chunk receives context from the previous chunk for continuity
-- **Content validation**: Word ratio + sentence spot-check ensures no content is lost
-- **Auto-retry**: On content loss, retries with explicit warning to the model
-- **Context caching**: System prompt cached for cost reduction on subsequent chunks
-
-### 3. Post-Processing (`processor.py`)
-- Heading hierarchy normalization (no H1→H3 jumps)
-- Orphan markdown marker cleanup
-- Table pipe consistency
-- Structural validation (residual tags, footnote matching, heading jumps)
-
-### 4. EPUB Building (`builder.py`)
-- Professional CSS with drop caps, proper typography
-- EPUB3 semantic markup (`epub:type` for chapters, footnotes, etc.)
-- Kindle popup footnotes
-- Cover image with format detection
-- TOC generation from headings or PDF bookmarks
-- Image optimization
-
-### 5. Validation (`validator.py`)
-- ZIP structure verification
-- OPF/metadata validation
-- XHTML well-formedness check
-
-## Supported Languages
-
-| Language | Code | Auto-detect |
-|----------|------|-------------|
-| English | `en` | ✅ |
-| Türkçe | `tr` | ✅ |
-| Deutsch | `de` | ✅ |
-| Français | `fr` | ✅ |
-| Español | `es` | ✅ |
-| Italiano | `it` | ✅ |
-| Português | `pt` | ✅ |
-| Nederlands | `nl` | ✅ |
-| Русский | `ru` | ✅ |
-| 中文 | `zh` | ✅ |
-| 日本語 | `ja` | ✅ |
-| 한국어 | `ko` | ✅ |
-| العربية | `ar` | ✅ |
-
-Other languages work too — select "Auto-detect" or type the ISO 639-1 code.
-
-## Configuration
-
-### Environment Variables
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `OPENROUTER_API_KEY` | Your OpenRouter API key | (none) |
-| `OPENROUTER_MODEL` | Default AI model | `google/gemini-2.5-flash-lite` |
-| `GRADIO_SERVER_PORT` | Web UI port | `7862` |
-
-### Recommended Models
-
-| Model | Speed | Quality | Cost |
-|-------|-------|---------|------|
-| `google/gemini-2.5-flash-lite` | ⚡⚡⚡ | ★★★★ | $0.10/M input |
-| `google/gemini-2.5-flash` | ⚡⚡ | ★★★★★ | $0.15/M input |
-| `deepseek/deepseek-chat-v3-0324` | ⚡⚡ | ★★★★ | $0.14/M input |
-| `anthropic/claude-3.5-haiku` | ⚡⚡ | ★★★★★ | $0.80/M input |
-| `openai/gpt-4o-mini` | ⚡⚡ | ★★★★ | $0.15/M input |
-| `google/gemini-2.5-pro` | ⚡ | ★★★★★ | $1.25/M input |
-| `anthropic/claude-sonnet-4` | ⚡ | ★★★★★ | $3.00/M input |
-
-You can use any model available on [OpenRouter](https://openrouter.ai/models).
-
-## Project Structure
-
-```
-pdf-to-epub/
-├── app.py           # Gradio web UI and conversion pipeline
-├── extractor.py     # PDF text/image/table/footnote extraction
-├── processor.py     # AI processing engine with validation
-├── builder.py       # EPUB3 builder with professional formatting
-├── differ.py        # Word-level diff for quality comparison
-├── validator.py     # EPUB structure validation
-├── test_fixes.py    # Test suite (21 tests)
-├── requirements.txt # Python dependencies
-├── .env.example     # Environment variable template
-└── LICENSE          # MIT License
-```
-
-## Running Tests
-
-```bash
-pytest test_fixes.py -v
-```
-
-## Limitations
-
-- **Scanned PDFs**: Requires selectable text. Scanned/image-only PDFs are not supported (OCR preprocessing needed).
-- **Complex layouts**: Multi-column detection works for simple 2-column layouts. Very complex magazine-style layouts may need manual adjustment.
-- **DRM**: Cannot process DRM-protected PDFs.
-- **API costs**: Each conversion uses AI tokens. Cost depends on document size and model choice. The UI shows real-time cost tracking.
-
-## Contributing
-
-Contributions are welcome! Please open an issue or pull request.
-
-## Author
-
-**Erdoğan Matrak** — [matrakim@gmail.com](mailto:matrakim@gmail.com)
-
-## License
-
-[MIT License](LICENSE)
+**Erdoğan Matrak** · [MIT project license](LICENSE). Bundled dependencies retain their own licenses.

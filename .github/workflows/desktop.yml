@@ -1,0 +1,38 @@
+name: Desktop
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['desktop/**', '.github/workflows/desktop.yml', '*.py', '*.html', '*.css', '*.js', 'requirements.txt']
+permissions:
+  contents: read
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v7
+      - run: uv python install 3.11 --no-bin --install-dir build/runtime
+      - run: uv pip install --python 3.11 --target build/vendor --only-binary :all: -r requirements.txt
+      - run: uv run --no-project --python 3.11 desktop/stage.py
+      - if: runner.os == 'Windows'
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp desktop/windows.iss
+      - if: runner.os == 'macOS'
+        run: |
+          mkdir dist image
+          mv 'build/PDF to EPUB.app' image/
+          ln -s /Applications image/Applications
+          hdiutil create -volname "PDF to EPUB" -srcfolder image -format UDZO "dist/PDF-to-EPUB-macOS-$(uname -m).dmg"
+          hdiutil verify dist/*.dmg
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PDF-to-EPUB-${{ runner.os }}-${{ runner.arch }}
+          path: dist/*
+          if-no-files-found: error
+          compression-level: 0

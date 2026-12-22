@@ -124,12 +124,26 @@ def _sanitize_text(text: str) -> str:
     return text
 
 
-def _is_page_empty(text: str, min_words: int = 3) -> bool:
-    """Check if extracted page text is effectively empty (no real content)."""
-    stripped = re.sub(r'\[.*?\]', '', text)  # remove tags
-    stripped = re.sub(r'---.*?---', '', stripped)  # remove separators
-    words = [w for w in stripped.split() if len(w) >= 2 and not w.isdigit()]
-    return len(words) < min_words
+# Only attach distinctive suffix fragments. Short standalone words (de, mi,
+# ile, şey, ...) and ambiguous single letters must retain their boundaries.
+_SUFFIX_GAP = re.compile(
+    r"\b([^\W\d_]{3,}[ıiuü])[ \t]+(yor(?:um|sun|uz|sunuz|lar|du|muş|ken)?)\b"
+    r"|\b([^\W\d_]{3,})[ \t]+(larla|lerle|lardan|lerden|larımız|lerimiz)\b"
+)
+
+
+def repair_boundaries(text: str) -> str:
+    def join(m):
+        stem, ending = m.group(1, 2) if m[1] else m.group(3, 4)
+        if m[1] and (len(stem) < 5 or stem.lower() in {"kendini", "birini", "onları", "bizleri", "sizleri"}):
+            return m[0]
+        if m[3]:
+            vowels = re.findall("[aeıioöuü]", stem.lower())
+            if not vowels or (vowels[-1] in "aıou") != ending.startswith("la"):
+                return m[0]
+        return stem + ending
+
+    return _SUFFIX_GAP.sub(join, text)
 
 
 @dataclass
@@ -452,16 +466,16 @@ def _detect_headers_footers(doc: fitz.Document, sample_pages: int = 30) -> tuple
                 for line in block["lines"]:
                     line_text = "".join(s["text"] for s in line["spans"]).strip()
                     if line_text:
-                        texts.append(line_text)
+                        texts.append((line_text, line["bbox"]))
         if texts:
-            ft = texts[0]
-            lt = texts[-1]
-            if len(ft) < 120:
+            ft, first_box = texts[0]
+            lt, last_box = texts[-1]
+            if first_box[3] < page.rect.height * .1 and len(ft) < 120:
                 first_lines[re.sub(r'\d+', '#', ft)] += 1
-            if len(lt) < 120:
+            if last_box[1] > page.rect.height * .9 and len(lt) < 120:
                 last_lines[re.sub(r'\d+', '#', lt)] += 1
 
-    threshold = sample_count * 0.3
+    threshold = max(2, sample_count * 0.3)
     headers = {t for t, c in first_lines.items() if c >= threshold}
     footers = {t for t, c in last_lines.items() if c >= threshold}
     return headers, footers
@@ -632,6 +646,8 @@ def _extract_page_elements(page: fitz.Page, doc: fitz.Document, page_num: int) -
                         "x": line["bbox"][0],
                         "spans": spans,
                         "block_no": block["number"],
+                        "margin": (line["bbox"][3] < page.rect.height * .1 or
+                                   line["bbox"][1] > page.rect.height * .9),
                     })
 
     # Images
@@ -640,7 +656,7 @@ def _extract_page_elements(page: fitz.Page, doc: fitz.Document, page_num: int) -
         xref = img_info[0]
         try:
             base_image = doc.extract_image(xref)
-            if not base_image or len(base_image["image"]) < 500:
+            if not base_image or not base_image["image"]:
                 continue
             ext = base_image.get("ext", "png")
             img_bytes = base_image["image"]
@@ -714,7 +730,7 @@ def _annotate_page_elements(
             "".join(s["text"] for s in ls) for ls in block_lines
         ).strip()
 
-        if _is_header_footer(combined_raw, headers, footers) or _is_page_number(combined_raw):
+        if el.get("margin") and (_is_header_footer(combined_raw, headers, footers) or _is_page_number(combined_raw)):
             i = j
             continue
 
@@ -848,6 +864,12 @@ def _guess_title(doc: fitz.Document, filename_stem: str) -> str:
 # Main extraction
 # ═══════════════════════════════════════════════════════════════════════════
 
+def _join_blocks(match):
+    pair = match[1] + " " + match[2]
+    fixed = repair_boundaries(pair)
+    return fixed if fixed != pair else match[0]
+
+
 def extract_pdf(pdf_path: str | Path, pages_per_chunk: int = 5) -> ExtractionResult:
     """
     Main entry point — full-featured PDF extraction.
@@ -860,7 +882,14 @@ def extract_pdf(pdf_path: str | Path, pages_per_chunk: int = 5) -> ExtractionRes
       5. Annotate with semantic font tags + inline formatting
       6. Rejoin hyphenated words
     """
+    import jobs
+    job = jobs.current.get()
     doc = fitz.open(str(pdf_path))
+    if job and job.start:
+        if not 1 <= job.start <= len(doc):
+            doc.close()
+            raise ValueError("Başlangıç sayfası PDF dışında.")
+        doc.select(list(range(job.start - 1, min(len(doc), job.start + 4))))
     total_pages = len(doc)
 
     # Global analysis
@@ -880,6 +909,7 @@ def extract_pdf(pdf_path: str | Path, pages_per_chunk: int = 5) -> ExtractionRes
         pass
 
     all_page_texts: list[str] = []
+    page_numbers: list[int] = []
     all_images: dict[str, bytes] = {}
     all_footnotes: list[Footnote] = []
     skipped_pages: list[int] = []  # pages with no extractable text
@@ -888,6 +918,11 @@ def extract_pdf(pdf_path: str | Path, pages_per_chunk: int = 5) -> ExtractionRes
     prev_page_last_line: str | None = None
 
     for page_num in range(total_pages):
+        if job:
+            jobs.check()
+            job.read_total = total_pages
+            job.reading = page_num
+            job.progress((page_num, total_pages), desc=f"PDF okunuyor · {page_num + 1}/{total_pages}")
         page = doc[page_num]
         page_height = page.rect.height
         page_width = page.rect.width
@@ -912,6 +947,14 @@ def extract_pdf(pdf_path: str | Path, pages_per_chunk: int = 5) -> ExtractionRes
             elements, headers, footers, font_stats, tables_md
         )
         all_images.update(page_images)
+
+        # Preserve vector-only illustrations even without embedded image bytes.
+        if not annotated.strip() and (page.get_drawings() or page.get_image_info()):
+            name = f"page_{page_num + 1:04d}.png"
+            all_images[name] = page.get_pixmap(matrix=fitz.Matrix(1.5, 1.5)).tobytes("png")
+            annotated = f"[IMAGE:{name}]"
+
+        annotated = re.sub(r"(\w+)\n\[BODY:[^\]]+\][ \t]+(\w+)", _join_blocks, annotated)
 
         # Step 6: Cross-page hyphenation
         if prev_page_last_line and annotated and all_page_texts:
@@ -945,7 +988,21 @@ def extract_pdf(pdf_path: str | Path, pages_per_chunk: int = 5) -> ExtractionRes
                                 lines = lines[1:]  # line is now empty, remove it
                             annotated = "\n".join(lines)
 
-        if annotated.strip() and not _is_page_empty(annotated):
+        # A page break can also split a suffix without a hyphen.
+        if prev_page_last_line and annotated:
+            first = re.match(r"^\[BODY:[^\]]+\]\s+(\w+)(.*)", annotated)
+            tail = re.search(r"(\w+)$", prev_page_last_line)
+            if first and tail and prev_page_last_line.startswith("[BODY:"):
+                pair = tail[1] + " " + first[1]
+                if repair_boundaries(pair) != pair:
+                    all_page_texts[-1] += first[1]
+                    annotated = (annotated[:first.start(1)] + first[2].lstrip()
+                                 if first[2].strip() else "") + annotated[first.end():]
+                    annotated = annotated.strip()
+
+        if annotated.strip():
+            page_numbers.append(page_num + (job.start if job and job.start else 1))
+            annotated = repair_boundaries(annotated)
             all_page_texts.append(annotated)
             # Track last line for cross-page hyphenation
             lines = annotated.strip().split("\n")
@@ -968,7 +1025,7 @@ def extract_pdf(pdf_path: str | Path, pages_per_chunk: int = 5) -> ExtractionRes
     footnote_id_offset = 0  # Global offset to make footnote IDs unique across chunks
 
     for i, page_text in enumerate(all_page_texts):
-        chunk_texts.append(f"--- Sayfa {i + 1} ---\n{page_text}")
+        chunk_texts.append(f"--- Sayfa {page_numbers[i]} ---\n{page_text}")
 
         if len(chunk_texts) >= pages_per_chunk or i == len(all_page_texts) - 1:
             combined = "\n\n".join(chunk_texts)
@@ -1000,8 +1057,8 @@ def extract_pdf(pdf_path: str | Path, pages_per_chunk: int = 5) -> ExtractionRes
             chunk = Chunk(
                 index=len(chunks),
                 text=combined,
-                page_start=chunk_start + 1,
-                page_end=i + 1,
+                page_start=page_numbers[chunk_start],
+                page_end=page_numbers[i],
             )
             chunks.append(chunk)
             chunk_texts = []

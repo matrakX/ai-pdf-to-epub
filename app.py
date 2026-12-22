@@ -14,6 +14,10 @@ Features:
 """
 
 import asyncio
+import jobs
+import ui_text as ui
+from concurrent.futures import ThreadPoolExecutor
+from reader import render_epub
 import atexit
 import io
 import os
@@ -26,7 +30,7 @@ from pathlib import Path
 import gradio as gr
 
 from extractor import extract_pdf, ExtractionResult
-from processor import process_chunks, translate_chunks, ProcessingResult, FontStats
+from processor import process_chunks, translate_chunks, ProcessingResult, FontStats, cost_summary
 from builder import build_epub
 from differ import compute_diff, DiffResult
 from validator import validate_epub, ValidationResult
@@ -37,7 +41,7 @@ _temp_dirs: list[Path] = []
 
 
 def _cleanup_temp_dirs():
-    """Remove previously created temp directories."""
+    """Only run on shutdown. Concurrent sessions can still be downloading."""
     for d in _temp_dirs:
         shutil.rmtree(d, ignore_errors=True)
     _temp_dirs.clear()
@@ -68,44 +72,51 @@ async def _convert_single(
             progress_callback("\n".join(log_lines))
 
     pdf_name = Path(pdf_path).stem
-    log(f"📄 Opening PDF: {pdf_name}")
+    job = jobs.current.get()
+    if job:
+        job.begin(pdf_path, job.settings)
+        if job.start:
+            pdf_name += f"_sample_{job.start}"
+    log(f"📄 PDF açılıyor: {pdf_name}")
 
     # ── Extract ──────────────────────────────────────────
-    log("🔍 Extracting text (font analysis, table scan, footnote detection)...")
-    extraction: ExtractionResult = extract_pdf(pdf_path, pages_per_chunk=chunk_size)
+    log("🔍 Metin, yazı tipleri, tablolar ve dipnotlar inceleniyor...")
+    extraction: ExtractionResult = extract_pdf(pdf_path, pages_per_chunk=1 if job else chunk_size)
+    if not extraction.chunks:
+        raise ValueError("No readable text or images found in the PDF.")
 
-    log(f"  • {extraction.total_pages} pages, {len(extraction.chunks)} chunks")
-    log(f"  • Body font: {extraction.font_stats.body_size}pt")
+    log(f"  • {extraction.total_pages} sayfa, {len(extraction.chunks)} parça")
+    log(f"  • Metin boyutu: {extraction.font_stats.body_size}pt")
     if extraction.font_stats.heading_sizes:
-        log(f"  • Heading fonts: {', '.join(f'{s}pt' for s in extraction.font_stats.heading_sizes)}")
-    log(f"  • {len(extraction.images)} images, {len(extraction.footnotes)} footnotes")
+        log(f"  • Başlık boyutları: {', '.join(f'{s}pt' for s in extraction.font_stats.heading_sizes)}")
+    log(f"  • {len(extraction.images)} görsel, {len(extraction.footnotes)} dipnot")
     if extraction.pdf_toc:
-        log(f"  • PDF TOC: {len(extraction.pdf_toc)} entries")
-    log(f"  • Detected title: {extraction.title_guess}")
-    log(f"  • Author: {extraction.author_guess}")
+        log(f"  • İçindekiler: {len(extraction.pdf_toc)} kayıt")
+    log(f"  • Başlık: {extraction.title_guess}")
+    log(f"  • Yazar: {extraction.author_guess}")
     if extraction.cover_image:
-        log("  • Cover image found ✓")
+        log("  • Kapak bulundu ✓")
     if extraction.skipped_pages:
         count = len(extraction.skipped_pages)
         if count <= 10:
             pages_str = ", ".join(str(p) for p in extraction.skipped_pages)
-            log(f"  ⚠ {count} blank pages skipped (scanned/image?): page {pages_str}")
+            log(f"  ⚠ {count} boş sayfa atlandı. Sayfalar {pages_str}")
         else:
-            log(f"  ⚠ {count} blank pages skipped (may be scanned PDF, OCR needed)")
+            log(f"  ⚠ {count} boş sayfa atlandı. OCR gerekebilir.")
 
     # Auto-detect language from first chunk text
     detected_lang = language
     if language == "auto":
         detected_lang = _detect_language(extraction.chunks[0].text if extraction.chunks else "")
-        log(f"  🌐 Detected language: {detected_lang}")
+        log(f"  🌐 Belge dili: {detected_lang}")
 
     # ── Process with AI ──────────────────────────────────
-    log(f"\n🤖 Formatting text with AI ({model})...")
+    log(f"\n🤖 Metin düzenleniyor...")
     original_chunks_text = [c.text for c in extraction.chunks]
 
     def on_ai_progress(done, total, idx, success):
         status = "✓" if success else "⚠"
-        log(f"  [{done}/{total}] Chunk {idx + 1} {status}")
+        log(f"  [{done}/{total}] Parça {idx + 1} {status}")
 
     results: list[ProcessingResult] = await process_chunks(
         extraction.chunks,
@@ -120,33 +131,36 @@ async def _convert_single(
     validated_count = sum(1 for r in results if r.validated)
     avg_ratio = sum(r.word_ratio for r in results) / len(results) if results else 0
 
-    log(f"\n📊 AI results: {success_count}/{len(results)} successful, "
-        f"{validated_count} validated, avg word ratio: {avg_ratio:.0%}")
+    log(f"\n📊 İşlem sonuçları: {success_count}/{len(results)} başarılı, "
+        f"{validated_count} doğrulandı, ortalama karakter oranı: {avg_ratio:.0%}")
 
     # Token/cost summary
     total_prompt_tokens = sum(r.prompt_tokens for r in results)
     total_completion_tokens = sum(r.completion_tokens for r in results)
     total_cached_tokens = sum(r.cached_tokens for r in results)
-    total_cost = sum(r.cost_usd for r in results)
     simple_count = sum(1 for r in results if r.complexity == "simple")
 
     if total_prompt_tokens > 0:
-        log(f"💰 Token usage: {total_prompt_tokens:,} input + {total_completion_tokens:,} output "
-            f"({total_cached_tokens:,} cached), total cost: ${total_cost:.4f}")
+        log(f"💰 Token kullanımı: {total_prompt_tokens:,} girdi + {total_completion_tokens:,} çıktı "
+            f"({total_cached_tokens:,} önbellekte){cost_summary(results)}")
     if simple_count > 0:
-        log(f"⚡ {simple_count} simple chunks processed directly (AI skipped)")
+        log(f"⚡ {simple_count} parça yerelde işlendi")
 
     for r in results:
         if r.error:
-            log(f"  ⚠ Chunk {r.chunk_index + 1}: {r.error}")
+            chunk = extraction.chunks[r.chunk_index]
+            log(f"  ⚠ Sayfalar {chunk.page_start}–{chunk.page_end}: {r.error}")
         if r.structural_warnings:
-            log(f"  🔍 Chunk {r.chunk_index + 1} structural warnings: {'; '.join(r.structural_warnings)}")
+            log(f"  🔍 Parça {r.chunk_index + 1} yapı uyarıları: {'; '.join(r.structural_warnings)}")
 
     # ── Merge markdown ───────────────────────────────────
     markdown_text = "\n\n".join(r.markdown for r in results)
 
+    jobs.check()
+    if job:
+        job.stage(2, "Bölümler ve görseller paketleniyor.")
     # ── Build EPUB ───────────────────────────────────────
-    log("\n📖 Building EPUB...")
+    log("\n📖 EPUB oluşturuluyor...")
     output_dir = Path(tempfile.mkdtemp(prefix="epub_"))
     _temp_dirs.append(output_dir)
     epub_path = output_dir / f"{pdf_name}.epub"
@@ -169,26 +183,33 @@ async def _convert_single(
     else:
         log(f"  ✓ EPUB yazıldı: {epub_path.name} ({epub_size / 1024:.0f} KB)")
 
+    if job:
+        job.stage(3, "EPUB yapısı denetleniyor.")
     # ── Validate ─────────────────────────────────────────
-    log("\n🔎 Validating EPUB...")
+    log("\n🔎 EPUB doğrulanıyor...")
     val_result: ValidationResult = validate_epub(epub_path)
     log(val_result.summary())
+    if job:
+        job.invalid |= not val_result.is_valid
+        job.note("EPUB doğrulandı." if val_result.is_valid else "Doğrulama hatası.")
 
     # ── Diff report ──────────────────────────────────────
     diff_html = ""
     if generate_diff:
-        log("\n📊 Generating diff report...")
+        log("\n📊 Karşılaştırma hazırlanıyor...")
         processed_texts = [r.markdown for r in results]
         diff_result: DiffResult = compute_diff(original_chunks_text, processed_texts)
         diff_html = diff_result.html_report
-        log(f"  Text preservation score: {diff_result.overall_score * 100:.1f}%")
-        log(f"  Original: {diff_result.total_words_original:,} words → "
-            f"Processed: {diff_result.total_words_processed:,} words")
+        log(f"  Metin korunumu: {diff_result.overall_score * 100:.1f}%")
+        log(f"  Kaynak: {diff_result.total_words_original:,} kelime → "
+            f"Çıktı: {diff_result.total_words_processed:,} kelime")
 
     # ── Preview data ─────────────────────────────────────
-    preview_html = _generate_preview_html(markdown_text, extraction)
+    if job:
+        job.stage(3, "Okuyucu hazırlanıyor.")
+    preview_html = render_epub(epub_path)
 
-    log(f"\n✅ Conversion complete!")
+    log(f"\n✅ Dönüşüm tamamlandı.")
 
     return {
         "epub_path": str(epub_path),
@@ -197,42 +218,6 @@ async def _convert_single(
         "preview_html": preview_html,
         "validation": val_result.summary(),
     }
-
-
-def _generate_preview_html(markdown_text: str, extraction: ExtractionResult) -> str:
-    """Generate a preview HTML for the EPUB content."""
-    import markdown as md_lib
-
-    parts = []
-    parts.append('<div style="font-family: Georgia, serif; padding: 1em; max-width: 700px; margin: auto;">')
-
-    # Title
-    parts.append(f'<h1 style="text-align:center; margin-bottom:0.5em;">{extraction.title_guess}</h1>')
-    parts.append(f'<p style="text-align:center; color:#666;">{extraction.total_pages} pages</p>')
-    parts.append('<hr/>')
-
-    # TOC from PDF
-    if extraction.pdf_toc:
-        parts.append('<h2>Table of Contents</h2><ul style="list-style:none; padding-left:0;">')
-        for level, title, page in extraction.pdf_toc:
-            indent = (level - 1) * 20
-            parts.append(
-                f'<li style="margin-left:{indent}px; padding:2px 0;">'
-                f'<span style="color:#888;">p.{page}</span> {title}</li>'
-            )
-        parts.append('</ul><hr/>')
-
-    # First chapter preview (first 3000 chars of markdown)
-    preview_md = markdown_text[:3000]
-    if len(markdown_text) > 3000:
-        preview_md += "\n\n*[... preview truncated ...]*"
-
-    preview_body = md_lib.markdown(preview_md, extensions=["tables", "smarty"])
-    parts.append('<h2>Preview</h2>')
-    parts.append(preview_body)
-    parts.append('</div>')
-
-    return "\n".join(parts)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -257,33 +242,40 @@ async def _translate_single(
             progress_callback("\n".join(log_lines))
 
     pdf_name = Path(pdf_path).stem
-    log(f"📄 Opening PDF: {pdf_name}")
+    job = jobs.current.get()
+    if job:
+        job.begin(pdf_path, job.settings)
+        if job.start:
+            pdf_name += f"_sample_{job.start}"
+    log(f"📄 PDF açılıyor: {pdf_name}")
 
     # ── Extract ──────────────────────────────────────────
-    log("🔍 Extracting text...")
-    extraction: ExtractionResult = extract_pdf(pdf_path, pages_per_chunk=chunk_size)
+    log("🔍 Metin çıkarılıyor...")
+    extraction: ExtractionResult = extract_pdf(pdf_path, pages_per_chunk=1 if job else chunk_size)
+    if not extraction.chunks:
+        raise ValueError("No readable text or images found in the PDF.")
 
-    log(f"  • {extraction.total_pages} pages, {len(extraction.chunks)} chunks")
-    log(f"  • Body font: {extraction.font_stats.body_size}pt")
-    log(f"  • {len(extraction.images)} images, {len(extraction.footnotes)} footnotes")
+    log(f"  • {extraction.total_pages} sayfa, {len(extraction.chunks)} parça")
+    log(f"  • Metin boyutu: {extraction.font_stats.body_size}pt")
+    log(f"  • {len(extraction.images)} görsel, {len(extraction.footnotes)} dipnot")
     if extraction.cover_image:
-        log("  • Cover image found ✓")
+        log("  • Kapak bulundu ✓")
 
     # Auto-detect source language
     detected_source = source_lang
     if source_lang == "auto":
         detected_source = _detect_language(extraction.chunks[0].text if extraction.chunks else "")
-        log(f"  🌐 Detected source language: {detected_source}")
+        log(f"  🌐 Kaynak dil: {detected_source}")
 
-    log(f"  🎯 Target language: {target_lang}")
+    log(f"  🎯 Hedef dil: {target_lang}")
 
     # ── Translate with AI ────────────────────────────────
-    log(f"\n🌍 Translating {detected_source} → {target_lang} with AI ({model})...")
+    log(f"\n🌍 Çeviri yapılıyor. {detected_source} → {target_lang} ({model})...")
     original_chunks_text = [c.text for c in extraction.chunks]
 
     def on_progress(done, total, idx, success):
         status = "✓" if success else "⚠"
-        log(f"  [{done}/{total}] Chunk {idx + 1} {status}")
+        log(f"  [{done}/{total}] Parça {idx + 1} {status}")
 
     results: list[ProcessingResult] = await translate_chunks(
         extraction.chunks,
@@ -296,27 +288,33 @@ async def _translate_single(
     )
 
     success_count = sum(1 for r in results if r.success)
-    log(f"\n📊 Translation results: {success_count}/{len(results)} successful")
+    log(f"\n📊 Çeviri sonuçları: {success_count}/{len(results)} başarılı")
 
     # Token/cost summary
     total_prompt_tokens = sum(r.prompt_tokens for r in results)
     total_completion_tokens = sum(r.completion_tokens for r in results)
     total_cached_tokens = sum(r.cached_tokens for r in results)
-    total_cost = sum(r.cost_usd for r in results)
 
     if total_prompt_tokens > 0:
-        log(f"💰 Token usage: {total_prompt_tokens:,} input + {total_completion_tokens:,} output "
-            f"({total_cached_tokens:,} cached), total cost: ${total_cost:.4f}")
+        log(f"💰 Token kullanımı: {total_prompt_tokens:,} girdi + {total_completion_tokens:,} çıktı "
+            f"({total_cached_tokens:,} önbellekte){cost_summary(results)}")
 
     for r in results:
         if r.error:
-            log(f"  ⚠ Chunk {r.chunk_index + 1}: {r.error}")
+            chunk = extraction.chunks[r.chunk_index]
+            log(f"  ⚠ Sayfalar {chunk.page_start}–{chunk.page_end}: {r.error}")
+
+    if success_count != len(extraction.chunks) or not all(r.validated for r in results):
+        raise ValueError("Incomplete translation. No EPUB exported. " + "\n".join(log_lines))
 
     # ── Merge markdown ───────────────────────────────────
     markdown_text = "\n\n".join(r.markdown for r in results)
 
+    jobs.check()
+    if job:
+        job.stage(2, "Bölümler ve görseller paketleniyor.")
     # ── Build EPUB ───────────────────────────────────────
-    log("\n📖 Building EPUB...")
+    log("\n📖 EPUB oluşturuluyor...")
     output_dir = Path(tempfile.mkdtemp(prefix="epub_"))
     _temp_dirs.append(output_dir)
     epub_path = output_dir / f"{pdf_name}_{target_lang}.epub"
@@ -335,22 +333,29 @@ async def _translate_single(
     )
     epub_size = epub_path.stat().st_size
     size_str = f"{epub_size / (1024*1024):.1f} MB" if epub_size >= 1024*1024 else f"{epub_size / 1024:.0f} KB"
-    log(f"  ✓ EPUB created: {epub_path.name} ({size_str})")
+    log(f"  ✓ EPUB oluşturuldu: {epub_path.name} ({size_str})")
 
+    if job:
+        job.stage(3, "EPUB yapısı denetleniyor.")
     # ── Validate ─────────────────────────────────────────
-    log("\n🔎 Validating EPUB...")
+    log("\n🔎 EPUB doğrulanıyor...")
     val_result: ValidationResult = validate_epub(epub_path)
     log(val_result.summary())
+    if job:
+        job.invalid |= not val_result.is_valid
+        job.note("EPUB doğrulandı." if val_result.is_valid else "Doğrulama hatası.")
 
     # ── Diff (original vs translation) ───────────────────
-    log("\n📊 Generating comparison report...")
+    log("\n📊 Karşılaştırma hazırlanıyor...")
     diff_result: DiffResult = compute_diff(original_chunks_text, [r.markdown for r in results])
     diff_html = diff_result.html_report
 
     # ── Preview ──────────────────────────────────────────
-    preview_html = _generate_preview_html(markdown_text, extraction)
+    if job:
+        job.stage(3, "Okuyucu hazırlanıyor.")
+    preview_html = render_epub(epub_path)
 
-    log(f"\n✅ Translation complete!")
+    log(f"\n✅ Çeviri tamamlandı.")
 
     return {
         "epub_path": str(epub_path),
@@ -379,33 +384,40 @@ async def _bilingual_single(
             progress_callback("\n".join(log_lines))
 
     pdf_name = Path(pdf_path).stem
-    log(f"📄 Opening PDF: {pdf_name}")
+    job = jobs.current.get()
+    if job:
+        job.begin(pdf_path, job.settings)
+        if job.start:
+            pdf_name += f"_sample_{job.start}"
+    log(f"📄 PDF açılıyor: {pdf_name}")
 
     # ── Extract ──────────────────────────────────────────
-    log("🔍 Extracting text...")
-    extraction: ExtractionResult = extract_pdf(pdf_path, pages_per_chunk=chunk_size)
+    log("🔍 Metin çıkarılıyor...")
+    extraction: ExtractionResult = extract_pdf(pdf_path, pages_per_chunk=1 if job else chunk_size)
+    if not extraction.chunks:
+        raise ValueError("No readable text or images found in the PDF.")
 
-    log(f"  • {extraction.total_pages} pages, {len(extraction.chunks)} chunks")
-    log(f"  • Body font: {extraction.font_stats.body_size}pt")
-    log(f"  • {len(extraction.images)} images, {len(extraction.footnotes)} footnotes")
+    log(f"  • {extraction.total_pages} sayfa, {len(extraction.chunks)} parça")
+    log(f"  • Metin boyutu: {extraction.font_stats.body_size}pt")
+    log(f"  • {len(extraction.images)} görsel, {len(extraction.footnotes)} dipnot")
     if extraction.cover_image:
-        log("  • Cover image found ✓")
+        log("  • Kapak bulundu ✓")
 
     # Auto-detect source language
     detected_source = source_lang
     if source_lang == "auto":
         detected_source = _detect_language(extraction.chunks[0].text if extraction.chunks else "")
-        log(f"  🌐 Detected source language: {detected_source}")
+        log(f"  🌐 Kaynak dil: {detected_source}")
 
-    log(f"  🎯 Target language: {target_lang}")
+    log(f"  🎯 Hedef dil: {target_lang}")
 
     # ── Bilingual translate with AI ──────────────────────
-    log(f"\n📚 Building bilingual {detected_source} ↔ {target_lang} with AI ({model})...")
+    log(f"\n📚 Çift dilli kitap hazırlanıyor. {detected_source} ↔ {target_lang} ({model})...")
     original_chunks_text = [c.text for c in extraction.chunks]
 
     def on_progress(done, total, idx, success):
         status = "✓" if success else "⚠"
-        log(f"  [{done}/{total}] Chunk {idx + 1} {status}")
+        log(f"  [{done}/{total}] Parça {idx + 1} {status}")
 
     results: list[ProcessingResult] = await translate_chunks(
         extraction.chunks,
@@ -419,27 +431,33 @@ async def _bilingual_single(
     )
 
     success_count = sum(1 for r in results if r.success)
-    log(f"\n📊 Bilingual results: {success_count}/{len(results)} successful")
+    log(f"\n📊 Çift dilli kitap sonuçları: {success_count}/{len(results)} başarılı")
 
     # Token/cost summary
     total_prompt_tokens = sum(r.prompt_tokens for r in results)
     total_completion_tokens = sum(r.completion_tokens for r in results)
     total_cached_tokens = sum(r.cached_tokens for r in results)
-    total_cost = sum(r.cost_usd for r in results)
 
     if total_prompt_tokens > 0:
-        log(f"💰 Token usage: {total_prompt_tokens:,} input + {total_completion_tokens:,} output "
-            f"({total_cached_tokens:,} cached), total cost: ${total_cost:.4f}")
+        log(f"💰 Token kullanımı: {total_prompt_tokens:,} girdi + {total_completion_tokens:,} çıktı "
+            f"({total_cached_tokens:,} önbellekte){cost_summary(results)}")
 
     for r in results:
         if r.error:
-            log(f"  ⚠ Chunk {r.chunk_index + 1}: {r.error}")
+            chunk = extraction.chunks[r.chunk_index]
+            log(f"  ⚠ Sayfalar {chunk.page_start}–{chunk.page_end}: {r.error}")
+
+    if success_count != len(extraction.chunks) or not all(r.validated for r in results):
+        raise ValueError("Incomplete translation. No EPUB exported. " + "\n".join(log_lines))
 
     # ── Merge markdown ───────────────────────────────────
     markdown_text = "\n\n".join(r.markdown for r in results)
 
+    jobs.check()
+    if job:
+        job.stage(2, "Bölümler ve görseller paketleniyor.")
     # ── Build EPUB ───────────────────────────────────────
-    log("\n📖 Building bilingual EPUB...")
+    log("\n📖 Çift dilli EPUB hazırlanıyor...")
     output_dir = Path(tempfile.mkdtemp(prefix="epub_"))
     _temp_dirs.append(output_dir)
     epub_path = output_dir / f"{pdf_name}_bilingual_{target_lang}.epub"
@@ -458,22 +476,29 @@ async def _bilingual_single(
     )
     epub_size = epub_path.stat().st_size
     size_str = f"{epub_size / (1024*1024):.1f} MB" if epub_size >= 1024*1024 else f"{epub_size / 1024:.0f} KB"
-    log(f"  ✓ EPUB created: {epub_path.name} ({size_str})")
+    log(f"  ✓ EPUB oluşturuldu: {epub_path.name} ({size_str})")
 
+    if job:
+        job.stage(3, "EPUB yapısı denetleniyor.")
     # ── Validate ─────────────────────────────────────────
-    log("\n🔎 Validating EPUB...")
+    log("\n🔎 EPUB doğrulanıyor...")
     val_result: ValidationResult = validate_epub(epub_path)
     log(val_result.summary())
+    if job:
+        job.invalid |= not val_result.is_valid
+        job.note("EPUB doğrulandı." if val_result.is_valid else "Doğrulama hatası.")
 
     # ── Diff (original vs bilingual) ─────────────────────
-    log("\n📊 Generating comparison report...")
+    log("\n📊 Karşılaştırma hazırlanıyor...")
     diff_result: DiffResult = compute_diff(original_chunks_text, [r.markdown for r in results])
     diff_html = diff_result.html_report
 
     # ── Preview ──────────────────────────────────────────
-    preview_html = _generate_preview_html(markdown_text, extraction)
+    if job:
+        job.stage(3, "Okuyucu hazırlanıyor.")
+    preview_html = render_epub(epub_path)
 
-    log(f"\n✅ Bilingual EPUB complete!")
+    log(f"\n✅ Çift dilli EPUB tamamlandı.")
 
     return {
         "epub_path": str(epub_path),
@@ -491,7 +516,7 @@ async def _bilingual_single(
 def convert_handler(files, chunk_size, generate_diff, api_key, model, language, progress=gr.Progress()):
     """Main conversion handler — supports single and batch files."""
     if not files:
-        return None, "❌ Please upload a PDF file.", "", "", ""
+        return None, "❌ PDF yükleyin.", "", "", ""
 
     if not isinstance(files, list):
         files = [files]
@@ -504,15 +529,13 @@ def convert_handler(files, chunk_size, generate_diff, api_key, model, language, 
             file_paths.append(f)
 
     if not file_paths:
-        return None, "❌ No valid PDF file found.", "", "", ""
+        return None, "❌ Geçerli PDF bulunamadı.", "", "", ""
 
-    # Validate API key
+    # Conversion can also run locally.
     api_key = (api_key or "").strip()
     if not api_key:
         from processor import DEFAULT_API_KEY
         api_key = DEFAULT_API_KEY
-    if not api_key:
-        return None, "❌ Please enter your OpenRouter API key.", "", "", ""
 
     is_batch = len(file_paths) > 1
     all_logs = []
@@ -520,9 +543,6 @@ def convert_handler(files, chunk_size, generate_diff, api_key, model, language, 
     all_diff_html = []
     all_preview_html = []
     all_validation = []
-
-    # Clean up temp dirs from previous conversions
-    _cleanup_temp_dirs()
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -544,6 +564,8 @@ def convert_handler(files, chunk_size, generate_diff, api_key, model, language, 
                     all_diff_html.append(result["diff_html"])
                 all_preview_html.append(result["preview_html"])
                 all_validation.append(result["validation"])
+            except jobs.Stopped as e:
+                return None, str(e), "", "", ""
             except Exception as e:
                 error_msg = f"❌ File failed: {Path(pdf_path).name} — {e}"
                 all_logs.append(error_msg)
@@ -568,7 +590,7 @@ def convert_handler(files, chunk_size, generate_diff, api_key, model, language, 
             for ep in epub_paths:
                 zf.write(ep, Path(ep).name)
         output_file = str(zip_path)
-        combined_log += f"\n\n📦 {len(epub_paths)} EPUBs packaged into ZIP file."
+        combined_log += f"\n\n📦 {len(epub_paths)} EPUB arşivlendi."
     else:
         output_file = epub_paths[0]
 
@@ -578,7 +600,7 @@ def convert_handler(files, chunk_size, generate_diff, api_key, model, language, 
 def translate_handler(files, chunk_size, api_key, model, source_lang, target_lang, progress=gr.Progress()):
     """Translation handler — translates PDF(s) and builds EPUB in target language."""
     if not files:
-        return None, "❌ Please upload a PDF file.", "", "", ""
+        return None, "❌ PDF yükleyin.", "", "", ""
 
     if not isinstance(files, list):
         files = [files]
@@ -591,15 +613,15 @@ def translate_handler(files, chunk_size, api_key, model, source_lang, target_lan
             file_paths.append(f)
 
     if not file_paths:
-        return None, "❌ No valid PDF file found.", "", "", ""
+        return None, "❌ Geçerli PDF bulunamadı.", "", "", ""
 
-    # Validate API key (translation always needs one)
+    # Conversion can also run locally. (translation always needs one)
     api_key = (api_key or "").strip()
     if not api_key:
         from processor import DEFAULT_API_KEY
         api_key = DEFAULT_API_KEY
     if not api_key:
-        return None, "❌ Please enter your OpenRouter API key. Translation requires an API key.", "", "", ""
+        return None, "❌ Çeviri için Gelişmiş ayarlar bölümüne OpenRouter anahtarınızı girin.", "", "", ""
 
     is_batch = len(file_paths) > 1
     all_logs = []
@@ -607,8 +629,6 @@ def translate_handler(files, chunk_size, api_key, model, source_lang, target_lan
     all_diff_html = []
     all_preview_html = []
     all_validation = []
-
-    _cleanup_temp_dirs()
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -629,6 +649,8 @@ def translate_handler(files, chunk_size, api_key, model, source_lang, target_lan
                     all_diff_html.append(result["diff_html"])
                 all_preview_html.append(result["preview_html"])
                 all_validation.append(result["validation"])
+            except jobs.Stopped as e:
+                return None, str(e), "", "", ""
             except Exception as e:
                 error_msg = f"❌ File failed: {Path(pdf_path).name} — {e}"
                 all_logs.append(error_msg)
@@ -639,7 +661,7 @@ def translate_handler(files, chunk_size, api_key, model, source_lang, target_lan
     combined_log = "\n".join(all_logs)
     combined_validation = "\n\n".join(all_validation)
     combined_preview = "\n<hr style='margin:2em 0;'/>\n".join(all_preview_html)
-    combined_diff = "\n".join(all_diff_html) if all_diff_html else "<p>No comparison report.</p>"
+    combined_diff = "\n".join(all_diff_html) if all_diff_html else "<p>Karşılaştırma raporu yok.</p>"
 
     if not epub_paths:
         return None, combined_log, "", combined_diff, combined_validation
@@ -652,7 +674,7 @@ def translate_handler(files, chunk_size, api_key, model, source_lang, target_lan
             for ep in epub_paths:
                 zf.write(ep, Path(ep).name)
         output_file = str(zip_path)
-        combined_log += f"\n\n📦 {len(epub_paths)} translated EPUBs packaged into ZIP file."
+        combined_log += f"\n\n📦 {len(epub_paths)} çevrilmiş EPUB arşivlendi."
     else:
         output_file = epub_paths[0]
 
@@ -662,7 +684,7 @@ def translate_handler(files, chunk_size, api_key, model, source_lang, target_lan
 def bilingual_handler(files, chunk_size, api_key, model, source_lang, target_lang, progress=gr.Progress()):
     """Bilingual handler — builds EPUB with each paragraph in both languages."""
     if not files:
-        return None, "❌ Please upload a PDF file.", "", "", ""
+        return None, "❌ PDF yükleyin.", "", "", ""
 
     if not isinstance(files, list):
         files = [files]
@@ -675,14 +697,14 @@ def bilingual_handler(files, chunk_size, api_key, model, source_lang, target_lan
             file_paths.append(f)
 
     if not file_paths:
-        return None, "❌ No valid PDF file found.", "", "", ""
+        return None, "❌ Geçerli PDF bulunamadı.", "", "", ""
 
     api_key = (api_key or "").strip()
     if not api_key:
         from processor import DEFAULT_API_KEY
         api_key = DEFAULT_API_KEY
     if not api_key:
-        return None, "❌ Please enter your OpenRouter API key. Bilingual mode requires an API key.", "", "", ""
+        return None, "❌ Çift dilli kitap için Gelişmiş ayarlar bölümüne OpenRouter anahtarınızı girin.", "", "", ""
 
     is_batch = len(file_paths) > 1
     all_logs = []
@@ -690,8 +712,6 @@ def bilingual_handler(files, chunk_size, api_key, model, source_lang, target_lan
     all_diff_html = []
     all_preview_html = []
     all_validation = []
-
-    _cleanup_temp_dirs()
 
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
@@ -712,6 +732,8 @@ def bilingual_handler(files, chunk_size, api_key, model, source_lang, target_lan
                     all_diff_html.append(result["diff_html"])
                 all_preview_html.append(result["preview_html"])
                 all_validation.append(result["validation"])
+            except jobs.Stopped as e:
+                return None, str(e), "", "", ""
             except Exception as e:
                 error_msg = f"❌ File failed: {Path(pdf_path).name} — {e}"
                 all_logs.append(error_msg)
@@ -722,7 +744,7 @@ def bilingual_handler(files, chunk_size, api_key, model, source_lang, target_lan
     combined_log = "\n".join(all_logs)
     combined_validation = "\n\n".join(all_validation)
     combined_preview = "\n<hr style='margin:2em 0;'/>\n".join(all_preview_html)
-    combined_diff = "\n".join(all_diff_html) if all_diff_html else "<p>No comparison report.</p>"
+    combined_diff = "\n".join(all_diff_html) if all_diff_html else "<p>Karşılaştırma raporu yok.</p>"
 
     if not epub_paths:
         return None, combined_log, "", combined_diff, combined_validation
@@ -735,7 +757,7 @@ def bilingual_handler(files, chunk_size, api_key, model, source_lang, target_lan
             for ep in epub_paths:
                 zf.write(ep, Path(ep).name)
         output_file = str(zip_path)
-        combined_log += f"\n\n📦 {len(epub_paths)} bilingual EPUBs packaged into ZIP file."
+        combined_log += f"\n\n📦 {len(epub_paths)} çift dilli EPUB arşivlendi."
     else:
         output_file = epub_paths[0]
 
@@ -785,150 +807,148 @@ def _detect_language(text: str) -> str:
 
 # Popular models available on OpenRouter
 MODEL_CHOICES = [
-    "google/gemini-2.5-flash-lite",
-    "google/gemini-2.5-flash",
-    "google/gemini-2.5-pro",
-    "anthropic/claude-sonnet-4",
-    "anthropic/claude-3.5-haiku",
-    "openai/gpt-4o-mini",
-    "openai/gpt-4o",
-    "deepseek/deepseek-chat-v3-0324",
-    "meta-llama/llama-4-maverick",
+    "deepseek/deepseek-v4.1-flash",
+    "google/gemma-3-27b-it",
+    "qwen/qwen3.5-9b",
 ]
 
 LANGUAGE_CHOICES = [
-    ("Auto-detect", "auto"),
-    ("English", "en"),
+    ("Otomatik algıla", "auto"),
+    ("İngilizce", "en"),
     ("Türkçe", "tr"),
-    ("Deutsch", "de"),
-    ("Français", "fr"),
-    ("Español", "es"),
-    ("Italiano", "it"),
-    ("Português", "pt"),
-    ("Nederlands", "nl"),
-    ("Русский", "ru"),
-    ("中文", "zh"),
-    ("日本語", "ja"),
-    ("한국어", "ko"),
-    ("العربية", "ar"),
+    ("Almanca", "de"),
+    ("Fransızca", "fr"),
+    ("İspanyolca", "es"),
+    ("İtalyanca", "it"),
+    ("Portekizce", "pt"),
+    ("Felemenkçe", "nl"),
+    ("Rusça", "ru"),
+    ("Çince", "zh"),
+    ("Japonca", "ja"),
+    ("Korece", "ko"),
+    ("Arapça", "ar"),
 ]
 
 
-def create_ui():
-    with gr.Blocks(
-        title="PDF to EPUB Converter & Translator",
-        theme=gr.themes.Soft(),
-    ) as app:
-        gr.Markdown(
-            "# 📖 PDF to EPUB — Convert & Translate\n"
-            "Convert PDF files to EPUB or translate them into another language.\n"
-            "Supports any language. Single or batch processing."
-        )
+APP_CSS = Path(__file__).with_name("tracking.css").read_text(encoding="utf8")
 
-        with gr.Row():
-            with gr.Column(scale=1):
-                mode_radio = gr.Radio(
-                    choices=["📖 Convert", "🌍 Translate", "📚 Bilingual"],
-                    value="📖 Convert",
-                    label="Mode",
-                    info="Bilingual: each paragraph in both languages — great for language learners",
-                )
 
-                file_input = gr.File(
-                    label="PDF File(s)",
-                    file_types=[".pdf"],
-                    file_count="multiple",
-                    type="filepath",
-                )
+def create_ui(initial_epub=None):
+    with gr.Blocks(title="PDF → EPUB · Kitap dönüştürme") as app:
+        with gr.Row(elem_id="topbar"):
+            gr.HTML('<header class="mast"><b>◫　PDF → EPUB</b></header>',
+                    js_on_load=Path(__file__).with_name("locale.js").read_text(encoding="utf8"))
+            locale = gr.Radio(["TR", "EN"], value="TR", show_label=False, container=False,
+                              min_width=114, scale=0, elem_id="locale")
+        gr.HTML(ui.pair('<h1 class="headline">Kitap dönüştürme</h1>',
+                        '<h1 class="headline">Book conversion</h1>'))
+        with gr.Row(elem_id="desk"):
+            with gr.Column(scale=1, min_width=0, elem_id="setup"):
+                gr.HTML(ui.pair('<h2 class="settings-title">Kaynak ve ayarlar</h2>',
+                                '<h2 class="settings-title">Source and settings</h2>'))
+                file_input = gr.File(label="PDF seç", file_types=[".pdf"], file_count="multiple",
+                                     type="filepath", elem_id="drop", height=116, show_label=False)
+                mode_radio = gr.Dropdown(["Dönüştür", "Çevir", "Çift dilli EPUB"],
+                                         value="Dönüştür", label="İşlem", filterable=False)
+                language_dropdown = gr.Dropdown(
+                    choices=[label for label, _ in LANGUAGE_CHOICES],
+                    value="Otomatik algıla", label="Belge dili")
+                target_language_dropdown = gr.Dropdown(
+                    choices=[label for label, code in LANGUAGE_CHOICES if code != "auto"],
+                    value="Türkçe", label="Hedef dil", visible=False)
+                model_dropdown = gr.Dropdown(choices=MODEL_CHOICES,
+                    value=MODEL_CHOICES[0], label="Yapay zekâ modeli",
+                    allow_custom_value=True)
+                with gr.Accordion("Gelişmiş ayarlar", open=False) as advanced:
+                    api_key_input = gr.Textbox(label="OpenRouter API anahtarı",
+                        placeholder="sk-or-v1-...", type="password",
+                        info="Boş bırakırsanız varsa .env anahtarı kullanılır.")
+                    chunk_slider = gr.Slider(minimum=1, maximum=6, value=5, step=1,
+                                             label="Parça sınırı · bin karakter")
+                    diff_toggle = gr.Checkbox(label="Karşılaştırma raporu", value=True)
+                start_page = gr.Number(value=1, minimum=1, precision=0, label="Önizleme başlangıç sayfası")
+                action_btn = gr.Button("5 sayfayı dene", variant="primary", elem_id="sample")
+                full_btn = gr.Button("Onayla ve tüm kitabı işle", elem_id="whole")
+                gr.HTML(ui.pair('<p class="hint">Anahtarsız dönüşüm yereldir. Durdurduğunuz işleme aynı '
+                        'ayarlarla devam edebilirsiniz. Gönderilen istekler ücretlendirilebilir.</p>',
+                        '<p class="hint">Without an API key, conversion runs locally. Resume with the same '
+                        'settings. Requests already sent may incur charges.</p>'))
+            with gr.Column(scale=3, min_width=0, elem_id="workspace"):
+                with gr.Column(elem_id="monitor", min_width=0):
+                    tracker = gr.HTML(value=ui.panel(jobs.IDLE), elem_id="tracking")
+                    with gr.Row(elem_id="controls"):
+                        status = gr.HTML(ui.panel("PDF seçmeniz bekleniyor."))
+                        stop_btn = gr.Button("Durdur", min_width=88, scale=0, elem_id="halt")
+                download = gr.DownloadButton(
+                    "EPUB indir", value=str(initial_epub) if initial_epub else None,
+                    visible=bool(initial_epub), variant="primary", elem_id="download-book")
+                with gr.Tabs(selected="reader" if initial_epub else "output", elem_id="views") as views:
+                    with gr.TabItem("Çıktı", id="output") as output_tab:
+                        output_file = gr.File(label="EPUB / ZIP dosyası", interactive=False, height=100, elem_id="output-file")
+                        gr.HTML(ui.pair("<b>İşlem kaydı</b>", "<b>Processing log</b>"))
+                        log_output = gr.HTML(ui.pair("Dönüşüm ayrıntıları burada görünecek.",
+                                                     "Conversion details will appear here."))
+                    with gr.TabItem("Okuyucu", id="reader") as reader_tab:
+                        preview_html = gr.HTML(value=render_epub(initial_epub) if initial_epub else
+                                               ui.pair("Bir EPUB açın veya dönüşümü tamamlayın.", "Open an EPUB or finish a conversion."))
+                        upload = gr.UploadButton("EPUB aç", file_types=[".epub"])
+                        upload.upload(render_epub, inputs=upload, outputs=preview_html)
+                    with gr.TabItem("Karşılaştırma") as diff_tab:
+                        diff_html = gr.HTML(value=ui.pair("Metin karşılaştırması dönüşümden sonra burada görünecek.", "Compare the text here after conversion."))
+                    with gr.TabItem("Doğrulama") as validation_tab:
+                        validation_output = gr.HTML(ui.pair("EPUB doğrulama sonuçları", "EPUB validation results"))
 
-                with gr.Accordion("⚙️ AI Settings", open=True):
-                    api_key_input = gr.Textbox(
-                        label="OpenRouter API Key",
-                        placeholder="sk-or-v1-...",
-                        type="password",
-                        info="Get your key at openrouter.ai/keys. Leave blank to use .env file.",
-                    )
-                    model_dropdown = gr.Dropdown(
-                        choices=MODEL_CHOICES,
-                        value="google/gemini-2.5-flash-lite",
-                        label="AI Model",
-                        allow_custom_value=True,
-                        info="Select a model or type any OpenRouter model ID",
-                    )
-                    language_dropdown = gr.Dropdown(
-                        choices=[label for label, _ in LANGUAGE_CHOICES],
-                        value="Auto-detect",
-                        label="Document Language",
-                        info="Auto-detect works for most languages",
-                    )
-                    # Translation-specific: target language
-                    target_language_dropdown = gr.Dropdown(
-                        choices=[label for label, _ in LANGUAGE_CHOICES if _ != "auto"],
-                        value="Türkçe",
-                        label="Target Language",
-                        info="The language to translate the PDF into",
-                        visible=False,
-                    )
+        def localize(language, mode, source, target):
+            en = language == "EN"
+            translate = mode != "Dönüştür"
 
-                with gr.Accordion("🔧 Advanced", open=False):
-                    chunk_slider = gr.Slider(
-                        minimum=3, maximum=20, value=10, step=1,
-                        label="Chunk size (pages/chunk)",
-                        info="Larger = fewer API calls & lower cost. Smaller = more accurate.",
-                    )
-                    diff_toggle = gr.Checkbox(
-                        label="Generate diff report",
-                        value=True,
-                        info="Compare original and AI output",
-                    )
+            def label(tr, eng):
+                return gr.update(label=eng if en else tr)
 
-                action_btn = gr.Button("🚀 Convert", variant="primary", size="lg")
+            def languages(include_auto):
+                return [(ui.LANGUAGES[code] if en else tr, tr)
+                        for tr, code in LANGUAGE_CHOICES if include_auto or code != "auto"]
 
-            with gr.Column(scale=2):
-                with gr.Tabs():
-                    with gr.TabItem("📦 Output"):
-                        output_file = gr.File(label="EPUB / ZIP file")
-                        log_output = gr.Textbox(
-                            label="Processing log",
-                            lines=20,
-                            max_lines=40,
-                            interactive=False,
-                        )
-
-                    with gr.TabItem("👁️ Preview"):
-                        preview_html = gr.HTML(label="EPUB Preview")
-
-                    with gr.TabItem("📊 Diff Report"):
-                        diff_html = gr.HTML(label="Text Preservation Report")
-
-                    with gr.TabItem("✅ Validation"):
-                        validation_output = gr.Textbox(
-                            label="EPUB Validation Results",
-                            lines=15,
-                            interactive=False,
-                        )
-
-        # --- Mode toggle: show/hide target language, update button label ---
-        def _on_mode_change(mode):
-            is_translate = mode in ("🌍 Translate", "📚 Bilingual")
-            btn_labels = {
-                "📖 Convert": "🚀 Convert",
-                "🌍 Translate": "🌍 Translate",
-                "📚 Bilingual": "📚 Build Bilingual",
-            }
             return (
-                gr.update(visible=is_translate),                     # target_language_dropdown
-                gr.update(label="Source Language" if is_translate else "Document Language"),  # language_dropdown label
-                gr.update(value=btn_labels.get(mode, "🚀 Convert")),  # action_btn label
+                gr.update(choices=[(eng if en else tr, tr) for tr, eng in ui.MODES.items()],
+                          value=mode, label="Mode" if en else "İşlem"),
+                gr.update(choices=languages(True), value=source,
+                          label=(("Source language" if translate else "Document language") if en
+                                 else ("Kaynak dil" if translate else "Belge dili"))),
+                gr.update(choices=languages(False), value=target, visible=translate,
+                          label="Target language" if en else "Hedef dil"),
+                label("Yapay zekâ modeli", "AI model"), label("Gelişmiş ayarlar", "Advanced settings"),
+                gr.update(label="OpenRouter API key" if en else "OpenRouter API anahtarı",
+                          info="Leave blank to use the .env key if configured." if en else
+                               "Boş bırakırsanız varsa .env anahtarı kullanılır."),
+                label("Parça sınırı · bin karakter", "Chunk limit · thousand characters"),
+                label("Karşılaştırma raporu", "Comparison report"),
+                label("Önizleme başlangıç sayfası", "Preview start page"),
+                "Test 5 pages" if en else "5 sayfayı dene",
+                "Approve and process entire book" if en else "Onayla ve tüm kitabı işle",
+                "Stop" if en else "Durdur",
+                label("Çıktı", "Output"), label("Okuyucu", "Reader"),
+                label("Karşılaştırma", "Comparison"), label("Doğrulama", "Validation"),
+                label("EPUB / ZIP dosyası", "EPUB / ZIP file"),
+                gr.update(label="Open EPUB" if en else "EPUB aç"),
+                gr.update(label="Download" if en else "İndir"),
             )
 
-        mode_radio.change(
-            fn=_on_mode_change,
-            inputs=[mode_radio],
-            outputs=[target_language_dropdown, language_dropdown, action_btn],
-        )
+        app.load(None, outputs=locale, js="""() => {
+            try { return localStorage.getItem('epub.ui') === 'EN' ? 'EN' : 'TR' }
+            catch { return 'TR' }
+        }""")
+        for event in (locale.change, mode_radio.input):
+            event(localize, inputs=[locale, mode_radio, language_dropdown, target_language_dropdown],
+                  outputs=[mode_radio, language_dropdown, target_language_dropdown, model_dropdown,
+                           advanced, api_key_input, chunk_slider, diff_toggle, start_page, action_btn,
+                           full_btn, stop_btn, output_tab, reader_tab, diff_tab, validation_tab,
+                           output_file, upload, download], queue=False, show_progress="hidden",
+                  js="""(...args) => {
+                    window.dispatchEvent(new CustomEvent('epub-language', {detail: args[0]}))
+                    return args
+                  }""")
 
-        # --- Unified click handler ---
         def _on_action(mode, files, chunk_size, generate_diff, api_key, model,
                        language_label, target_language_label, progress=gr.Progress()):
             # Map language labels to codes
@@ -938,7 +958,7 @@ def create_ui():
                     lang_code = code
                     break
 
-            if mode == "📚 Bilingual":
+            if mode == "Çift dilli EPUB":
                 target_code = "tr"
                 for label, code in LANGUAGE_CHOICES:
                     if label == target_language_label:
@@ -946,7 +966,7 @@ def create_ui():
                         break
                 return bilingual_handler(files, chunk_size, api_key, model,
                                          lang_code, target_code, progress)
-            elif mode == "🌍 Translate":
+            elif mode == "Çevir":
                 target_code = "tr"
                 for label, code in LANGUAGE_CHOICES:
                     if label == target_language_label:
@@ -958,12 +978,87 @@ def create_ui():
                 return convert_handler(files, chunk_size, generate_diff, api_key,
                                        model, lang_code, progress)
 
-        action_btn.click(
-            fn=_on_action,
-            inputs=[mode_radio, file_input, chunk_slider, diff_toggle,
-                    api_key_input, model_dropdown, language_dropdown, target_language_dropdown],
-            outputs=[output_file, log_output, preview_html, diff_html, validation_output],
-        )
+        running = {}
+        approved = gr.State("")
+        inputs = [mode_radio, file_input, chunk_slider, diff_toggle, api_key_input,
+                  model_dropdown, language_dropdown, target_language_dropdown,
+                  start_page, approved, locale]
+        outputs = [output_file, log_output, preview_html, diff_html, validation_output,
+                   status, approved, tracker, download, views]
+
+        def bind(full):
+            def run(mode, files, size, diff, key, model, lang, target, start, previous, language,
+                    request: gr.Request, progress=gr.Progress()):
+                import hashlib
+                from processor import DEFAULT_API_KEY
+                if not files:
+                    raise gr.Error(ui.english("PDF seçin.") if language == "EN" else "PDF seçin.")
+                session = request.session_hash
+                settings = (mode, model, lang, target, bool((key or "").strip() or DEFAULT_API_KEY), size)
+                signature = hashlib.sha256(repr((files, settings, start)).encode()).hexdigest()
+                if full and signature != previous:
+                    raise gr.Error(ui.english("Önce aynı dosya ve ayarlarla 5 sayfalık testi tamamlayın.") if language == "EN" else "Önce aynı dosya ve ayarlarla 5 sayfalık testi tamamlayın.")
+                job = jobs.Job(lambda *a, **kw: None)
+                job.start = None if full else int(start)
+                job.settings = settings
+                job.limit = min(5200, int(size) * 1000)
+                if running.setdefault(session, job) is not job:
+                    raise gr.Error(ui.english("Bu oturumda işlem sürüyor.") if language == "EN" else "Bu oturumda işlem sürüyor.")
+                def work():
+                    token = jobs.current.set(job)
+                    try:
+                        return _on_action(mode, files, size, diff, key, model, lang, target, job.progress)
+                    finally:
+                        jobs.current.reset(token)
+
+                try:
+                    with ThreadPoolExecutor(max_workers=1) as pool:
+                        future = pool.submit(work)
+                        try:
+                            while not future.done():
+                                yield (*[gr.skip() for _ in range(5)], ui.panel("İşlem sürüyor…"), previous, ui.panel(job.panel()), gr.update(visible=False), gr.skip())
+                                try:
+                                    future.result(timeout=.65)
+                                except TimeoutError:
+                                    pass
+                            result = future.result()
+                        finally:
+                            if not future.done():
+                                job.stopped.set()
+                    ok = bool(result[0]) and "File failed:" not in result[1] and not job.invalid
+                    if job.stopped.is_set():
+                        message = "Durduruldu. Aynı düğmeyle kaldığınız yerden devam edin."
+                    elif ok:
+                        job.phase = 4
+                        message = "Tamamlandı." if full else "Önizleme hazır. Tüm kitap için onay bekleniyor."
+                    else:
+                        message = "İşlem tamamlanamadı. İşlem kaydını kontrol edin."
+                    job.note(message)
+                    result = tuple(s.replace("File failed:", "Dosya işlenemedi:").replace(
+                        "Incomplete translation. No EPUB exported.", "Çeviri eksik. EPUB oluşturulmadı.")
+                        if i in (1, 4) and isinstance(s, str) else s for i, s in enumerate(result))
+                    path = result[0]
+                    label = "ZIP indir" if path and str(path).lower().endswith(".zip") else "EPUB indir"
+                    if language == "EN":
+                        label = "Download ZIP" if label.startswith("ZIP") else "Download EPUB"
+                    yield (result[0], ui.report(result[1]), result[2], result[3], ui.report(result[4]),
+                           ui.panel(message), signature if ok and not full else previous, ui.panel(job.panel(message)),
+                           gr.update(value=path, visible=bool(path), label=label),
+                           gr.update(selected="reader" if path and result[2] else "output"))
+                finally:
+                    running.pop(session, None)
+            return run
+
+        def stop(request: gr.Request):
+            job = running.get(request.session_hash)
+            if job:
+                job.stopped.set()
+                return ui.panel("Durduruluyor…")
+            return ui.panel("Etkin işlem yok.")
+
+        for button, full in [(action_btn, False), (full_btn, True)]:
+            button.click(bind(full), inputs=inputs, outputs=outputs, concurrency_limit=4, show_progress="hidden")
+        stop_btn.click(stop, outputs=status, queue=False)
 
     return app
 
@@ -976,7 +1071,8 @@ if __name__ == "__main__":
     app = create_ui()
     port = int(os.environ.get("GRADIO_SERVER_PORT", 7862))
     app.launch(
-        server_name="0.0.0.0",
+        css=APP_CSS,
+        server_name=os.getenv("GRADIO_SERVER_NAME", "127.0.0.1"),
         server_port=port,
         share=False,
         inbrowser=True,
